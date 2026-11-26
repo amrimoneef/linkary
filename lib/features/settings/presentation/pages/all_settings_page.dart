@@ -26,6 +26,7 @@ import '../../../../core/widgets/expandable_power_menu.dart';
 import 'battery_settings_page.dart';
 import '../../../quick_search/presentation/pages/quick_search_page.dart';
 import '../../../feedback/presentation/pages/feedback_page.dart';
+import '../../../modem_firmware_update/presentation/controllers/modem_firmware_controller.dart';
 
 class AllSettingsPage extends StatelessWidget {
   const AllSettingsPage({super.key});
@@ -318,6 +319,15 @@ class AllSettingsPage extends StatelessWidget {
           icon: Iconsax.message_favorite,
           gradientColors: const [Color(0xFF38BDF8), Color(0xFF2563EB)],
           onTap: () => Get.to(() => const FeedbackPage()),
+        ),
+
+        // 8.5 تحديث نظام المودم
+        _buildSettingCard(
+          title: 'تحديث المودم',
+          subtitle: 'فحص وتحديث نظام المودم',
+          icon: Iconsax.cpu_setting,
+          gradientColors: const [Color(0xFF00C6FF), Color(0xFF0072FF)],
+          onTap: () => Get.find<ModemFirmwareController>().checkForUpdate(isManual: true),
         ),
 
         // 9. حول التطبيق

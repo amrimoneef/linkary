@@ -3,6 +3,7 @@ import '../../../../core/services/tutorial_service.dart';
 import '../../../../core/utils/whats_new_helper.dart';
 import '../../../../core/widgets/permissions_dialog.dart';
 import '../../../dashboard/presentation/controllers/dashboard_controller.dart';
+import '../../../modem_firmware_update/presentation/controllers/modem_firmware_controller.dart';
 
 class MainLayoutController extends GetxController {
   // 🚀 المتغير التفاعلي الذي يراقب الشاشة الحالية (يبدأ بـ 1 = الرئيسية)
@@ -22,6 +23,11 @@ class MainLayoutController extends GetxController {
     
     // 2️⃣ ثانياً: عرض نافذة طلب صلاحيات الإشعارات بعد إغلاق التحديثات
     await PermissionsDialog.showIfNeeded();
+
+    // 2.5️⃣ فحص تحديثات نظام المودم المخصصة لإصدار الأندرويد وإصدار المودم
+    if (Get.isRegistered<ModemFirmwareController>()) {
+      await Get.find<ModemFirmwareController>().checkOnStartup();
+    }
 
     // 3️⃣ ثالثاً: بدء الدرس التفاعلي للشاشة الرئيسية بعد خلو الشاشة من أي حوارات منبثقة
     await Future.delayed(const Duration(milliseconds: 600));
