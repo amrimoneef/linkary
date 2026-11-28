@@ -10,6 +10,7 @@ import 'core/services/fcm_notification_service.dart';
 import 'features/connected_devices/infrastructure/services/background_device_monitor.dart';
 import 'features/connected_devices/infrastructure/services/device_notification_service.dart';
 import 'features/connected_devices/presentation/pages/connected_devices_page.dart';
+import 'features/modem_firmware_update/infrastructure/services/firmware_background_download_bridge.dart';
 import 'features/quick_tools_and_widgets/infrastructure/services/widget_refresh_task.dart';
 import 'features/quick_search/presentation/widgets/global_search_gesture_wrapper.dart';
 import 'features/splash/presentation/pages/splash_page.dart';
@@ -32,6 +33,8 @@ void callbackDispatcher() {
     } else if (task == widgetScreenUnlockTask) {
       // تحديث تلقائي عند فتح الشاشة — مع rate-limit 3 دقائق
       await WidgetRefreshTask.run(isManual: false);
+    } else if (task == firmwareDownloadWorkTask) {
+      return await FirmwareBackgroundDownloadBridge.runWorkmanagerDownloadTask(inputData);
     }
     return Future.value(true);
   });

@@ -10,15 +10,23 @@ import android.app.AppOpsManager
 import android.app.usage.NetworkStats
 import android.app.usage.NetworkStatsManager
 import android.app.usage.UsageStatsManager
-import android.content.Context;
+import android.content.BroadcastReceiver
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
-import android.net.VpnService
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import java.net.NetworkInterface
+import android.net.VpnService
+import androidx.core.content.ContextCompat
 import android.os.Build
 import android.os.Process
+import android.system.OsConstants
 import android.provider.Settings
 import android.util.LruCache
 import android.util.Log
@@ -32,10 +40,16 @@ import androidx.activity.enableEdgeToEdge
 import androidx.annotation.NonNull
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.job.JobInfo
+import android.app.job.JobScheduler
+import android.os.PersistableBundle
+import android.os.PowerManager
+import android.view.WindowManager
 import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
 
@@ -46,13 +60,18 @@ class MainActivity: FlutterFragmentActivity() {
     private val WIFI_RSSI_CHANNEL = "com.linkary/wifi_rssi"
     private val ANTI_LOSS_CHANNEL = "com.linkary/anti_loss"
     private val QUICK_SETTINGS_TILE_CHANNEL = "com.linkary/quick_settings_tile"
+    private val FIRMWARE_CHANNEL = "com.linkary/firmware_download"
+    private val FIRMWARE_EVENT_CHANNEL = "com.linkary/firmware_download_events"
     private val VPN_REQUEST_CODE = 1001
     private var vpnPendingResult: MethodChannel.Result? = null
+    private var firmwareWakeLock: PowerManager.WakeLock? = null
+    private var firmwareWifiLock: WifiManager.WifiLock? = null
     
     // 🚀 Icon Cache to prevent expensive extractions on every refresh
     private val iconCache = LruCache<String, ByteArray>(1000) // Cache for 1000 icons (approx 5MB of RAM)
 
     private var pendingAction: String? = null
+    private var firmwareProgressReceiver: BroadcastReceiver? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -419,6 +438,291 @@ class MainActivity: FlutterFragmentActivity() {
                 else -> result.notImplemented()
             }
         }
+
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, FIRMWARE_EVENT_CHANNEL)
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    FirmwareDownloadHelper.eventSink = events
+                    registerFirmwareProgressReceiver()
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    FirmwareDownloadHelper.eventSink = null
+                }
+            })
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, FIRMWARE_CHANNEL).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "startUidtDownload" -> {
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        result.success(false)
+                        return@setMethodCallHandler
+                    }
+                    try {
+                        FirmwareDownloadHelper.clearCancelRequested(applicationContext)
+                        val releaseId = call.argument<Int>("releaseId") ?: 0
+                        val downloadUrl = call.argument<String>("downloadUrl") ?: ""
+                        val targetPath = call.argument<String>("targetPath") ?: ""
+                        val partPath = call.argument<String>("partPath") ?: ""
+                        val fileSize = call.argument<Number>("fileSize")?.toLong() ?: 0L
+                        val fileSha256 = call.argument<String>("fileSha256") ?: ""
+                        val title = call.argument<String>("title") ?: "تحديث نظام المودم"
+
+                        val extras = PersistableBundle().apply {
+                            putInt("releaseId", releaseId)
+                            putString("downloadUrl", downloadUrl)
+                            putString("targetPath", targetPath)
+                            putString("partPath", partPath)
+                            putLong("fileSize", fileSize)
+                            putString("fileSha256", fileSha256)
+                            putString("title", title)
+                        }
+
+                        val networkRequest = NetworkRequest.Builder()
+                            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                            .build()
+
+                        val jobInfoBuilder = JobInfo.Builder(
+                            FirmwareDownloadHelper.JOB_ID,
+                            ComponentName(this, FirmwareDownloadJobService::class.java)
+                        )
+                            .setUserInitiated(true)
+                            .setRequiredNetwork(networkRequest)
+                            .setExtras(extras)
+
+                        if (fileSize > 0) {
+                            jobInfoBuilder.setEstimatedNetworkBytes(fileSize, 0L)
+                        }
+
+                        val scheduler = getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
+                        val scheduled = scheduler.schedule(jobInfoBuilder.build())
+                        result.success(scheduled == JobScheduler.RESULT_SUCCESS)
+                    } catch (e: Exception) {
+                        Log.w("FirmwareDownload", "UIDT schedule fallback: ${e.message}")
+                        result.success(false)
+                    }
+                }
+                "cancelDownload" -> {
+                    FirmwareDownloadHelper.markCancelRequested(applicationContext)
+                    try {
+                        val scheduler = getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
+                        scheduler.cancel(FirmwareDownloadHelper.JOB_ID)
+                        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                        nm.cancel(FirmwareDownloadHelper.PROGRESS_NOTIF_ID)
+                        FirmwareDownloadHelper.saveAndEmitStatus(
+                            applicationContext, 0, "cancelled", 0.0, 0L, 0L, 0L
+                        )
+                    } catch (_: Exception) {}
+                    result.success(true)
+                }
+                "getDownloadStatus" -> {
+                    val statusMap = FirmwareDownloadHelper.getStatusMap(applicationContext).toMutableMap()
+                    val isJobScheduled = try {
+                        val scheduler = getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
+                        scheduler.getPendingJob(FirmwareDownloadHelper.JOB_ID) != null
+                    } catch (_: Exception) {
+                        false
+                    }
+                    statusMap["isJobActive"] = isJobScheduled
+                    result.success(statusMap)
+                }
+                "setKeepScreenOn" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: false
+                    runOnUiThread {
+                        if (enabled) {
+                            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        } else {
+                            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        }
+                    }
+                    result.success(true)
+                }
+                "acquireTransferLocks" -> {
+                    acquireTransferLocks()
+                    result.success(true)
+                }
+                "releaseTransferLocks" -> {
+                    releaseTransferLocks()
+                    result.success(true)
+                }
+                "bindProcessToModemWifi" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: false
+                    result.success(bindProcessToModemWifi(enabled))
+                }
+                "getModemWifiDiagnostics" -> {
+                    result.success(getModemWifiDiagnostics())
+                }
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    private fun acquireTransferLocks() {
+        try {
+            if (firmwareWakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                firmwareWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "linkary:firmware_transfer")
+                firmwareWakeLock?.setReferenceCounted(false)
+            }
+            if (firmwareWakeLock?.isHeld == false) {
+                firmwareWakeLock?.acquire(15 * 60 * 1000L)
+            }
+
+            if (firmwareWifiLock == null) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                @Suppress("DEPRECATION")
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                firmwareWifiLock = wm.createWifiLock(mode, "linkary:firmware_wifi")
+                firmwareWifiLock?.setReferenceCounted(false)
+            }
+            if (firmwareWifiLock?.isHeld == false) {
+                firmwareWifiLock?.acquire()
+            }
+        } catch (e: Exception) {
+            Log.w("FirmwareDownload", "Lock acquire warning: ${e.message}")
+        }
+    }
+
+    private fun releaseTransferLocks() {
+        try {
+            if (firmwareWakeLock?.isHeld == true) firmwareWakeLock?.release()
+        } catch (_: Exception) {}
+        try {
+            if (firmwareWifiLock?.isHeld == true) firmwareWifiLock?.release()
+        } catch (_: Exception) {}
+    }
+
+    private fun bindProcessToModemWifi(enabled: Boolean): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return false
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            if (!enabled) {
+                cm.bindProcessToNetwork(null)
+            } else {
+                val wifiNetwork = findModemWifiNetwork(cm)
+                if (wifiNetwork != null) {
+                    cm.bindProcessToNetwork(wifiNetwork)
+                } else {
+                    false
+                }
+            }
+        } catch (e: Exception) {
+            Log.w("FirmwareDownload", "bindProcessToModemWifi($enabled) warning: ${e.message}")
+            false
+        }
+    }
+
+    private fun findModemWifiNetwork(cm: ConnectivityManager): Network? {
+        var fallbackWifi: Network? = null
+        @Suppress("DEPRECATION")
+        for (network in cm.allNetworks) {
+            val caps = cm.getNetworkCapabilities(network) ?: continue
+            if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue
+            fallbackWifi = network
+            val lp = cm.getLinkProperties(network)
+            val isModemSubnet = lp?.linkAddresses?.any {
+                val host = it.address?.hostAddress ?: ""
+                host.startsWith("192.168.8.")
+            } == true || lp?.routes?.any {
+                it.gateway?.hostAddress == "192.168.8.1"
+            } == true
+            if (isModemSubnet) return network
+        }
+        return fallbackWifi
+    }
+
+    private fun getModemWifiDiagnostics(): Map<String, Any> {
+        var isHotspotEnabled = false
+        try {
+            val interfaces = NetworkInterface.getNetworkInterfaces()
+            while (interfaces != null && interfaces.hasMoreElements()) {
+                val iface = interfaces.nextElement()
+                val name = iface.name?.lowercase() ?: continue
+                if (iface.isUp && (name.startsWith("swlan") || name.startsWith("softap") || name.startsWith("ap"))) {
+                    isHotspotEnabled = true
+                    break
+                }
+            }
+        } catch (_: Exception) {}
+
+        var txLinkSpeedMbps = -1
+        var rxLinkSpeedMbps = -1
+        var rssi = -127
+        var frequencyMhz = -1
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            @Suppress("DEPRECATION")
+            val info = wm.connectionInfo
+            if (info != null) {
+                rssi = info.rssi
+                frequencyMhz = info.frequency
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    txLinkSpeedMbps = info.txLinkSpeedMbps
+                    rxLinkSpeedMbps = info.rxLinkSpeedMbps
+                } else {
+                    @Suppress("DEPRECATION")
+                    txLinkSpeedMbps = info.linkSpeed
+                    rxLinkSpeedMbps = txLinkSpeedMbps
+                }
+            }
+        } catch (_: Exception) {}
+
+        return mapOf(
+            "isHotspotEnabled" to isHotspotEnabled,
+            "txLinkSpeedMbps" to txLinkSpeedMbps,
+            "rxLinkSpeedMbps" to rxLinkSpeedMbps,
+            "rssi" to rssi,
+            "frequencyMhz" to frequencyMhz,
+            "solSocket" to OsConstants.SOL_SOCKET,
+            "soSndbuf" to OsConstants.SO_SNDBUF
+        )
+    }
+
+    private fun registerFirmwareProgressReceiver() {
+        if (firmwareProgressReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action != FirmwareDownloadHelper.ACTION_FIRMWARE_PROGRESS) return
+                val payload = hashMapOf<String, Any?>(
+                    "releaseId" to intent.getIntExtra("releaseId", 0),
+                    "status" to (intent.getStringExtra("status") ?: "idle"),
+                    "progress" to intent.getDoubleExtra("progress", 0.0),
+                    "receivedBytes" to intent.getLongExtra("receivedBytes", 0L),
+                    "totalBytes" to intent.getLongExtra("totalBytes", 0L),
+                    "speedBytesPerSec" to intent.getLongExtra("speedBytesPerSec", 0L),
+                    "filePath" to intent.getStringExtra("filePath"),
+                    "error" to intent.getStringExtra("error")
+                )
+                runOnUiThread {
+                    try {
+                        FirmwareDownloadHelper.eventSink?.success(payload)
+                    } catch (_: Exception) {}
+                }
+            }
+        }
+        firmwareProgressReceiver = receiver
+        ContextCompat.registerReceiver(
+            this,
+            receiver,
+            IntentFilter(FirmwareDownloadHelper.ACTION_FIRMWARE_PROGRESS),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+    }
+
+    override fun onDestroy() {
+        firmwareProgressReceiver?.let {
+            try {
+                unregisterReceiver(it)
+            } catch (_: Exception) {}
+        }
+        firmwareProgressReceiver = null
+        releaseTransferLocks()
+        bindProcessToModemWifi(false)
+        super.onDestroy()
     }
 
     // تم نقل createQuickNotificationChannel إلى NotificationHelper.createChannel()

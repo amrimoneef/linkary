@@ -152,7 +152,9 @@ class ConnectedDevicesController extends GetxController {
 
   /// فحص الأجهزة المتصلة ومقارنتها بالقائمة المعروفة
   Future<void> _checkForNewDevices() async {
-    if (!isBgMonitorEnabled.value) return;
+    if (!isBgMonitorEnabled.value || SessionHelper.isFirmwareInstallInProgress) {
+      return;
+    }
     
     try {
       final result = await getConnectedDevicesUseCase.execute();

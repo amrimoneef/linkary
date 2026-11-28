@@ -161,11 +161,14 @@ import '../../features/device_data_limit/presentation/controllers/device_data_li
 import '../../features/device_management/presentation/controllers/device_management_controller.dart';
 import '../../features/modem_firmware_update/domain/repositories/modem_firmware_repository.dart';
 import '../../features/modem_firmware_update/domain/usecases/check_modem_firmware_update_usecase.dart';
+import '../../features/modem_firmware_update/domain/usecases/download_modem_firmware_usecase.dart';
 import '../../features/modem_firmware_update/domain/usecases/install_modem_firmware_usecase.dart';
+import '../../features/modem_firmware_update/infrastructure/data_sources/modem_firmware_cache_storage.dart';
 import '../../features/modem_firmware_update/infrastructure/data_sources/modem_firmware_local_storage.dart';
 import '../../features/modem_firmware_update/infrastructure/data_sources/modem_firmware_remote_data_source.dart';
 import '../../features/modem_firmware_update/infrastructure/data_sources/modem_local_firmware_data_source.dart';
 import '../../features/modem_firmware_update/infrastructure/repositories_impl/modem_firmware_repository_impl.dart';
+import '../../features/modem_firmware_update/infrastructure/services/firmware_background_download_bridge.dart';
 import '../../features/modem_firmware_update/presentation/controllers/modem_firmware_controller.dart';
 
 Future<void> initDI() async {
@@ -594,6 +597,8 @@ Future<void> initDI() async {
     () => ModemFirmwareLocalStorage(sharedPreferences: Get.find<SharedPreferences>()),
     fenix: true,
   );
+  Get.lazyPut(() => ModemFirmwareCacheStorage(), fenix: true);
+  Get.lazyPut(() => FirmwareBackgroundDownloadBridge(), fenix: true);
   Get.lazyPut(() => ModemFirmwareRemoteDataSource(), fenix: true);
   Get.lazyPut(() => ModemLocalFirmwareDataSource(), fenix: true);
   Get.lazyPut<ModemFirmwareRepository>(
@@ -601,11 +606,17 @@ Future<void> initDI() async {
       remoteDataSource: Get.find<ModemFirmwareRemoteDataSource>(),
       localFirmwareDataSource: Get.find<ModemLocalFirmwareDataSource>(),
       localStorage: Get.find<ModemFirmwareLocalStorage>(),
+      cacheStorage: Get.find<ModemFirmwareCacheStorage>(),
+      backgroundBridge: Get.find<FirmwareBackgroundDownloadBridge>(),
     ),
     fenix: true,
   );
   Get.lazyPut(
     () => CheckModemFirmwareUpdateUseCase(repository: Get.find<ModemFirmwareRepository>()),
+    fenix: true,
+  );
+  Get.lazyPut(
+    () => DownloadModemFirmwareUseCase(repository: Get.find<ModemFirmwareRepository>()),
     fenix: true,
   );
   Get.lazyPut(
@@ -615,6 +626,7 @@ Future<void> initDI() async {
   Get.lazyPut(
     () => ModemFirmwareController(
       checkUpdateUseCase: Get.find<CheckModemFirmwareUpdateUseCase>(),
+      downloadFirmwareUseCase: Get.find<DownloadModemFirmwareUseCase>(),
       installFirmwareUseCase: Get.find<InstallModemFirmwareUseCase>(),
       repository: Get.find<ModemFirmwareRepository>(),
     ),

@@ -186,21 +186,83 @@ class QuickNotificationService {
     }
   }
 
+  static void Function(String action)? _primaryActionListener;
+  static void Function()? _firmwareUpdateListener;
+  static String? _bufferedQuickAction;
+  static bool _actionHandlerBound = false;
+
+  void _ensureActionHandlerBound() {
+    if (_actionHandlerBound) return;
+    _actionHandlerBound = true;
+    _nativeChannel.setMethodCallHandler((call) async {
+      if (call.method == 'onActionReceived' && call.arguments is String) {
+        _dispatchNativeAction(call.arguments as String);
+      }
+    });
+  }
+
+  void _dispatchNativeAction(String action) {
+    if (action == 'firmware_update') {
+      _firmwareUpdateListener?.call();
+      return;
+    }
+    final primary = _primaryActionListener;
+    if (primary != null) {
+      primary(action);
+    } else {
+      _bufferedQuickAction = action;
+    }
+  }
+
   /// فحص الإجراء القادم من ضغطات الويدجت أو الإشعار أثناء بدء التشغيل
   Future<String?> getPendingAction() async {
+    _ensureActionHandlerBound();
+    if (_bufferedQuickAction != null) {
+      final buffered = _bufferedQuickAction;
+      _bufferedQuickAction = null;
+      return buffered;
+    }
     try {
-      return await _nativeChannel.invokeMethod<String>('getPendingAction');
+      final pending = await _nativeChannel.invokeMethod<String>('getPendingAction');
+      if (pending == 'firmware_update') {
+        _dispatchNativeAction(pending!);
+        return null;
+      }
+      return pending;
     } catch (_) {
       return null;
     }
   }
 
+  /// فحص وتصريف إجراء فتح شاشة تحديث المودم عند الضغط على إشعار التحديث
+  Future<bool> consumePendingFirmwareUpdateAction() async {
+    _ensureActionHandlerBound();
+    try {
+      final pending = await _nativeChannel.invokeMethod<String>('getPendingAction');
+      if (pending == 'firmware_update') {
+        return true;
+      }
+      if (pending != null && pending.isNotEmpty) {
+        _dispatchNativeAction(pending);
+      }
+    } catch (_) {}
+    return false;
+  }
+
   /// الاستماع للإجراءات القادمة من أزرار الويدجت أو الإشعار أثناء عمل التطبيق
   void setActionListener(void Function(String action) listener) {
-    _nativeChannel.setMethodCallHandler((call) async {
-      if (call.method == 'onActionReceived' && call.arguments is String) {
-        listener(call.arguments as String);
-      }
-    });
+    _ensureActionHandlerBound();
+    _primaryActionListener = listener;
+    if (_bufferedQuickAction != null) {
+      final buffered = _bufferedQuickAction!;
+      _bufferedQuickAction = null;
+      listener(buffered);
+    }
+  }
+
+  /// تسجيل مستمع خاص لفتح نافذة تحديث المودم دون التأثير على أزرار الإشعار السريع
+  void setFirmwareUpdateListener(void Function() listener) {
+    _ensureActionHandlerBound();
+    _firmwareUpdateListener = listener;
   }
 }

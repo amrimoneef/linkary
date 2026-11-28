@@ -4,6 +4,7 @@ import 'package:flutter/widgets.dart';
 import 'package:http/http.dart' as http;
 import 'package:get/get.dart';
 import '../utils/constants.dart';
+import '../utils/session_helper.dart';
 import 'session_manager.dart';
 import '../../features/modem_auth/presentation/controllers/auth_controller.dart';
 
@@ -14,12 +15,29 @@ import '../../features/modem_auth/presentation/controllers/auth_controller.dart'
 class SessionHeartbeatService with WidgetsBindingObserver {
   Timer? _heartbeatTimer;
   bool _isRunning = false;
+  bool _isPaused = false;
   bool _isRenewing = false;
   final String _baseUrl = AppConstants.modemBaseUrl;
 
+  void pause() {
+    _isPaused = true;
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = null;
+  }
+
+  void resume() {
+    _isPaused = false;
+    if (!_isRunning) return;
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = Timer.periodic(
+      Duration(seconds: AppConstants.sessionHeartbeatIntervalSeconds),
+      (_) => _performHeartbeat(),
+    );
+  }
+
   /// بدء خدمة الـ Heartbeat
   void start() {
-    if (_isRunning) return;
+    if (_isRunning || _isPaused || SessionHelper.isFirmwareInstallInProgress) return;
     _isRunning = true;
     WidgetsBinding.instance.addObserver(this);
 
@@ -48,6 +66,7 @@ class SessionHeartbeatService with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      if (_isPaused || SessionHelper.isFirmwareInstallInProgress) return;
       if (kDebugMode) debugPrint('💓 [Heartbeat] App resumed — immediate check + restart');
       // تحقق فوري عند العودة من الخلفية
       _performHeartbeat();
@@ -66,8 +85,9 @@ class SessionHeartbeatService with WidgetsBindingObserver {
 
   /// تنفيذ نبض واحد: طلب خفيف للمودم للتحقق من الجلسة وإبقائها حية
   Future<void> _performHeartbeat() async {
-    if (!_isRunning) return;
+    if (!_isRunning || _isPaused || SessionHelper.isFirmwareInstallInProgress) return;
 
+    final client = http.Client();
     try {
       final authController = Get.find<AuthController>();
       final sessionId = authController.currentUser?.sessionId;
@@ -82,11 +102,12 @@ class SessionHeartbeatService with WidgetsBindingObserver {
       // نستخدم get_sys_time لأنه أخف طلب ممكن ويتطلب جلسة صالحة
       final url = '$_baseUrl/api.cgi?path=router&method=get_sys_time&timeout=5&_=$timestamp';
 
-      final response = await http.Client().get(
+      final response = await client.get(
         Uri.parse(url),
         headers: {
           'Accept': 'application/json',
           'X-Requested-With': 'XMLHttpRequest',
+          'Connection': 'close',
           'Cookie': 'CGISID=$sessionId',
         },
       ).timeout(const Duration(seconds: 5));
@@ -105,6 +126,8 @@ class SessionHeartbeatService with WidgetsBindingObserver {
     } catch (e) {
       if (kDebugMode) debugPrint('💔 [Heartbeat] Error: $e');
       // لا نطرد المستخدم بسبب خطأ مؤقت في النبض — الـ Polling في Dashboard سيتعامل مع ذلك
+    } finally {
+      client.close();
     }
   }
 

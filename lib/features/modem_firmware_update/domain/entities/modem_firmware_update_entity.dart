@@ -3,6 +3,7 @@ enum FirmwareInstallStage {
   checking,
   downloading,
   verifying,
+  readyToInstall,
   uploadingToModem,
   flashing,
   rebooting,
@@ -14,11 +15,17 @@ class FirmwareUpdateProgress {
   final FirmwareInstallStage stage;
   final double progress;
   final String message;
+  final int receivedBytes;
+  final int totalBytes;
+  final int speedBytesPerSec;
 
   const FirmwareUpdateProgress({
     required this.stage,
     required this.progress,
     required this.message,
+    this.receivedBytes = 0,
+    this.totalBytes = 0,
+    this.speedBytesPerSec = 0,
   });
 }
 
@@ -46,7 +53,24 @@ class ModemDeviceIdentity {
   bool get requiresBatteryCheck =>
       deviceType.toLowerCase() != 'wingle' && deviceType.toLowerCase() != 'dongle';
 
-  bool get hasSufficientBattery => isCharging || batteryCapacity >= 45;
+  /// قاعدة أمان صارمة: لا يُسمح بالتحديث إلا إذا كانت البطارية 45% فأعلى حتى مع توصيل الشاحن.
+  bool get hasSufficientBattery => batteryCapacity >= 45;
+
+  ModemDeviceIdentity copyWith({
+    int? batteryCapacity,
+    bool? isCharging,
+  }) {
+    return ModemDeviceIdentity(
+      swVersion: swVersion,
+      hwVersion: hwVersion,
+      serialNumber: serialNumber,
+      modelCode: modelCode,
+      deviceType: deviceType,
+      platform: platform,
+      batteryCapacity: batteryCapacity ?? this.batteryCapacity,
+      isCharging: isCharging ?? this.isCharging,
+    );
+  }
 }
 
 class ModemFirmwareUpdateEntity {

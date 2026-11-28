@@ -124,7 +124,8 @@ RateLimiter::for('modem-firmware-check', function (Request $request) {
 });
 
 RateLimiter::for('modem-firmware-download', function (Request $request) {
-    return Limit::perHour(10)->by($request->ip());
+    // السماح بعدد طلبات كافٍ لدعم الاستئناف الجزئي (HTTP Range 206) وتعدد المحاولات
+    return Limit::perHour(120)->by($request->ip());
 });
 ```
 
@@ -199,4 +200,24 @@ Route::prefix('agent/modem-firmware')
 
 ### ب) تنزيل ملف التحديث
 `GET /api/agent/modem-firmware/download/{release}`
-- يعيد ملف `.bin` بصيغة `application/octet-stream` مع الترويسة `Content-Length` (ليعرض التطبيق نسبة التقدم بدقة)، ويقوم التطبيق بالتحقق من `file_sha256` قبل رفع الملف للمودم.
+
+لضمان سرعة التنزيل ودعم الاستئناف عند انقطاع الاتصال (`HTTP Range / 206 Partial Content`) بدون إعادة تنزيل الملف من البداية:
+- **ممنوع** استخدام `Storage::download()` أو البث اليدوي في PHP لأنها قد تمنع `Range` أو تُبقي الاتصال مغلقاً عند منتصف الملف.
+- استخدم **`response()->file($fullPath, $headers)`** لأن Laravel/Symfony `BinaryFileResponse` يدعم `Accept-Ranges: bytes` تلقائياً:
+
+```php
+$fullPath = Storage::disk('local')->path($release->file_path);
+
+return response()->file($fullPath, [
+    'Content-Type' => 'application/octet-stream',
+    'Content-Disposition' => 'attachment; filename="' . basename($release->file_name) . '"',
+    'Accept-Ranges' => 'bytes',
+    'Cache-Control' => 'private, no-store, no-transform',
+    'X-Accel-Buffering' => 'no',
+]);
+```
+
+- على مستوى **Nginx** لمسار التحميل، يُنصح بتعطيل الضغط والـ buffering لضمان ثبات `Content-Length` وسرعة الاستجابة:
+  - `gzip off;`
+  - `proxy_buffering off;` (إذا كان هناك Reverse Proxy أو Varnish)
+- يُرسل السيرفر `file_size` و`file_sha256` في `/check` ويقوم التطبيق بتنزيل الملف لمرة واحدة فقط وتخزينه محلياً مع التحقق من البصمة الرقمية `SHA-256` قبل الرفع للمودم.

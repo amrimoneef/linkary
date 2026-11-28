@@ -20,9 +20,9 @@ import '../../../../core/network/network_info.dart' as project_net;
 import 'package:network_info_plus/network_info_plus.dart' as plugin_net;
 import 'dart:async';
 import 'package:http/http.dart' as http;
-import 'package:flutter/widgets.dart';
 import '../../../../core/utils/formatters.dart';
 import '../../../../core/utils/constants.dart';
+import '../../../../core/utils/session_helper.dart';
 
 class AuthController extends GetxController with WidgetsBindingObserver {
   final LoginUseCase loginUseCase;
@@ -68,6 +68,11 @@ class AuthController extends GetxController with WidgetsBindingObserver {
 
   // حماية من التجديد المتزامن
   bool _isRenewing = false;
+  bool _firmwareUpdateInProgress = false;
+
+  void setFirmwareUpdateInProgress(bool active) {
+    _firmwareUpdateInProgress = active;
+  }
 
   // التحقق من حالة الجلسة وصلاحيتها فعلياً من المودم
   Future<bool> checkSession() async {
@@ -359,6 +364,7 @@ class AuthController extends GetxController with WidgetsBindingObserver {
 
   /// بدء خدمة الـ Heartbeat (تُستدعى بعد تسجيل الدخول الناجح)
   void startHeartbeat() {
+    SessionHelper.isFirmwareInstallInProgress = false;
     _heartbeatService ??= Get.find<SessionHeartbeatService>();
     _heartbeatService?.start();
   }
@@ -452,6 +458,7 @@ class AuthController extends GetxController with WidgetsBindingObserver {
     _networkMonitorTimer = Timer.periodic(
       Duration(seconds: AppConstants.networkMonitorIntervalSeconds),
       (timer) async {
+        if (_firmwareUpdateInProgress) return;
         // فقط نراقب إذا كان المستخدم مسجلاً للدخول بالفعل
         if (currentUser != null && currentUser!.isAuthenticated) {
           try {

@@ -68,6 +68,20 @@ class DashboardController extends GetxController with WidgetsBindingObserver {
   bool _hasWarnedDataLimit = false;
 
   Timer? _pollingTimer;
+  bool _pausedForFirmwareUpdate = false;
+
+  void pausePollingForFirmwareUpdate() {
+    _pausedForFirmwareUpdate = true;
+    _pollingTimer?.cancel();
+    _pollingTimer = null;
+  }
+
+  void resumePollingAfterFirmwareUpdate() {
+    _pausedForFirmwareUpdate = false;
+    if (_hasActiveSession) {
+      _startPolling();
+    }
+  }
 
   bool get _hasActiveSession {
     if (!Get.isRegistered<AuthController>()) return false;
@@ -105,8 +119,8 @@ class DashboardController extends GetxController with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      // Return to foreground: Restart polling immediately
-      if (_hasActiveSession) {
+      // Return to foreground: Restart polling immediately unless firmware install is active
+      if (_hasActiveSession && !_pausedForFirmwareUpdate) {
         _startPolling();
         fetchData(); 
       }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -8,25 +9,40 @@ import 'package:http/testing.dart';
 import 'package:linkary/features/modem_firmware_update/domain/entities/modem_firmware_update_entity.dart';
 import 'package:linkary/features/modem_firmware_update/domain/repositories/modem_firmware_repository.dart';
 import 'package:linkary/features/modem_firmware_update/domain/usecases/check_modem_firmware_update_usecase.dart';
+import 'package:linkary/features/modem_firmware_update/domain/usecases/download_modem_firmware_usecase.dart';
+import 'package:linkary/features/modem_firmware_update/domain/usecases/install_modem_firmware_usecase.dart';
+import 'package:linkary/features/modem_firmware_update/infrastructure/data_sources/modem_firmware_cache_storage.dart';
 import 'package:linkary/features/modem_firmware_update/infrastructure/data_sources/modem_firmware_local_storage.dart';
 import 'package:linkary/features/modem_firmware_update/infrastructure/data_sources/modem_firmware_remote_data_source.dart';
 import 'package:linkary/features/modem_firmware_update/infrastructure/data_sources/modem_local_firmware_data_source.dart';
 import 'package:linkary/features/modem_firmware_update/infrastructure/models/modem_firmware_update_model.dart';
+import 'package:linkary/features/modem_firmware_update/infrastructure/repositories_impl/modem_firmware_repository_impl.dart';
+import 'package:linkary/features/modem_firmware_update/infrastructure/services/firmware_background_download_bridge.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class _FakeModemFirmwareRepository implements ModemFirmwareRepository {
   final ModemDeviceIdentity identity;
   final ModemFirmwareUpdateEntity? update;
   bool snoozed;
+  File? cachedFile;
+  bool downloadCalled = false;
+  bool installCalled = false;
 
   _FakeModemFirmwareRepository({
     required this.identity,
     this.update,
     this.snoozed = false,
+    this.cachedFile,
   });
 
   @override
   Future<ModemDeviceIdentity> getModemIdentity() async => identity;
+
+  @override
+  Future<ModemDeviceIdentity> refreshBatteryStatus(
+    ModemDeviceIdentity current,
+  ) async =>
+      current;
 
   @override
   Future<ModemFirmwareUpdateEntity?> checkAvailableUpdate({
@@ -36,6 +52,12 @@ class _FakeModemFirmwareRepository implements ModemFirmwareRepository {
     required String appVersion,
   }) async =>
       update;
+
+  @override
+  Future<File?> getCachedVerifiedFirmware(
+    ModemFirmwareUpdateEntity target,
+  ) async =>
+      cachedFile;
 
   @override
   Future<bool> isReleaseSnoozed(String snoozeKey) async => snoozed;
@@ -51,11 +73,211 @@ class _FakeModemFirmwareRepository implements ModemFirmwareRepository {
   }
 
   @override
-  Stream<FirmwareUpdateProgress> downloadAndInstallFirmware({
+  Stream<FirmwareUpdateProgress> downloadFirmware({
+    required ModemFirmwareUpdateEntity update,
+  }) async* {
+    downloadCalled = true;
+    yield const FirmwareUpdateProgress(
+      stage: FirmwareInstallStage.readyToInstall,
+      progress: 1.0,
+      message: 'تم التنزيل',
+    );
+  }
+
+  @override
+  Future<void> cancelDownload() async {}
+
+  @override
+  Stream<FirmwareUpdateProgress> installCachedFirmware({
     required ModemFirmwareUpdateEntity update,
     required ModemDeviceIdentity identity,
-  }) =>
-      const Stream.empty();
+  }) async* {
+    installCalled = true;
+    yield const FirmwareUpdateProgress(
+      stage: FirmwareInstallStage.completed,
+      progress: 1.0,
+      message: 'تم التثبيت',
+    );
+  }
+}
+
+class _FakeBackgroundBridge extends FirmwareBackgroundDownloadBridge {
+  bool keepScreenOnEnabled = false;
+  bool locksAcquired = false;
+  bool locksReleased = false;
+  bool processBoundToWifi = false;
+  bool processUnboundFromWifi = false;
+
+  @override
+  Future<bool> startUidtDownload({
+    required ModemFirmwareUpdateEntity update,
+    required File targetFile,
+    required File partFile,
+  }) async =>
+      false;
+
+  @override
+  Future<void> scheduleWorkManagerFallback({
+    required ModemFirmwareUpdateEntity update,
+    required File targetFile,
+    required File partFile,
+  }) async {}
+
+  @override
+  Future<void> cancelWorkManagerFallback() async {}
+
+  @override
+  Future<void> cancelNativeDownload() async {}
+
+  @override
+  Future<void> setKeepScreenOn(bool enabled) async {
+    keepScreenOnEnabled = enabled;
+  }
+
+  @override
+  Future<void> acquireTransferLocks() async {
+    locksAcquired = true;
+  }
+
+  @override
+  Future<void> releaseTransferLocks() async {
+    locksReleased = true;
+  }
+
+  @override
+  Future<bool> bindProcessToModemWifi(bool enabled) async {
+    if (enabled) {
+      processBoundToWifi = true;
+    } else {
+      processUnboundFromWifi = true;
+    }
+    return true;
+  }
+
+  @override
+  Future<Map<String, dynamic>> getModemWifiDiagnostics() async => {
+        'isHotspotEnabled': false,
+        'txLinkSpeedMbps': 72,
+      };
+}
+
+class _CapturedDirectReq {
+  final Map<String, String> headers = {};
+  final List<int> body = [];
+  bool? persistentConnection;
+  bool? bufferOutput;
+  bool? followRedirects;
+  int contentLength = -1;
+}
+
+class _FakeHttpHeaders implements HttpHeaders {
+  final Map<String, String> _map;
+  _FakeHttpHeaders(this._map);
+
+  @override
+  void set(String name, Object value, {bool preserveHeaderCase = false}) {
+    _map[name.toLowerCase()] = value.toString();
+  }
+
+  @override
+  void removeAll(String name) {
+    _map.remove(name.toLowerCase());
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
+}
+
+class _FakeHttpClientResponse extends Stream<List<int>> implements HttpClientResponse {
+  @override
+  final int statusCode;
+  final List<int> _body;
+
+  _FakeHttpClientResponse(this.statusCode, this._body);
+
+  @override
+  StreamSubscription<List<int>> listen(
+    void Function(List<int> event)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) {
+    return Stream<List<int>>.value(_body).listen(
+      onData,
+      onError: onError,
+      onDone: onDone,
+      cancelOnError: cancelOnError,
+    );
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
+}
+
+class _FakeHttpClientRequest implements HttpClientRequest {
+  final _CapturedDirectReq record;
+  final Future<HttpClientResponse> Function(_CapturedDirectReq) onClose;
+
+  _FakeHttpClientRequest(this.record, this.onClose);
+
+  @override
+  late HttpHeaders headers = _FakeHttpHeaders(record.headers);
+
+  @override
+  bool get persistentConnection => record.persistentConnection ?? true;
+  @override
+  set persistentConnection(bool value) => record.persistentConnection = value;
+
+  @override
+  bool get bufferOutput => record.bufferOutput ?? true;
+  @override
+  set bufferOutput(bool value) => record.bufferOutput = value;
+
+  @override
+  bool get followRedirects => record.followRedirects ?? true;
+  @override
+  set followRedirects(bool value) => record.followRedirects = value;
+
+  @override
+  int get contentLength => record.contentLength;
+  @override
+  set contentLength(int value) => record.contentLength = value;
+
+  @override
+  void add(List<int> data) {
+    record.body.addAll(data);
+  }
+
+  @override
+  Future<void> flush() async {}
+
+  @override
+  Future<HttpClientResponse> close() => onClose(record);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
+}
+
+class _FakeDirectHttpClient implements HttpClient {
+  final Future<HttpClientResponse> Function(_CapturedDirectReq) handler;
+
+  _FakeDirectHttpClient(this.handler);
+
+  @override
+  Duration idleTimeout = const Duration(seconds: 15);
+  @override
+  Duration? connectionTimeout;
+
+  @override
+  Future<HttpClientRequest> postUrl(Uri url) async {
+    return _FakeHttpClientRequest(_CapturedDirectReq(), handler);
+  }
+
+  @override
+  void close({bool force = false}) {}
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
 }
 
 void main() {
@@ -71,6 +293,69 @@ void main() {
     batteryCapacity: 70,
     isCharging: false,
   );
+
+  ModemFirmwareUpdateEntity makeUpdate({
+    int releaseId = 7,
+    int fileSize = 1024,
+    String fileSha256 = '',
+    String sourceHost = 'test.sam4g.com',
+  }) {
+    return ModemFirmwareUpdateEntity(
+      releaseId: releaseId,
+      title: 'تحديث توافق أندرويد 17',
+      message: 'يحسن التوافق والاستقرار.',
+      targetAndroidVersion: '17',
+      modemModel: 'M56',
+      targetModemVersion: 'Mobile.Router.B19',
+      currentModemVersion: 'Mobile.Router.B15',
+      downloadUrl: 'https://$sourceHost/api/agent/modem-firmware/download/$releaseId',
+      fileName: 'fw_b19.bin',
+      fileSize: fileSize,
+      fileSha256: fileSha256,
+      isMandatory: false,
+      remindAfterHours: 24,
+      sourceHost: sourceHost,
+    );
+  }
+
+  group('ModemDeviceIdentity strict battery policy', () {
+    test('requires battery >= 45% even when charger is connected', () {
+      const chargingAt40 = ModemDeviceIdentity(
+        swVersion: 'Mobile.Router.B15',
+        hwVersion: 'H02',
+        serialNumber: 'M561025610009192',
+        modelCode: 'M56',
+        deviceType: 'mifi',
+        platform: 'ASR',
+        batteryCapacity: 40,
+        isCharging: true,
+      );
+      const chargingAt44 = ModemDeviceIdentity(
+        swVersion: 'Mobile.Router.B15',
+        hwVersion: 'H02',
+        serialNumber: 'M561025610009192',
+        modelCode: 'M56',
+        deviceType: 'mifi',
+        platform: 'ASR',
+        batteryCapacity: 44,
+        isCharging: true,
+      );
+      const dischargingAt45 = ModemDeviceIdentity(
+        swVersion: 'Mobile.Router.B15',
+        hwVersion: 'H02',
+        serialNumber: 'M561025610009192',
+        modelCode: 'M56',
+        deviceType: 'mifi',
+        platform: 'ASR',
+        batteryCapacity: 45,
+        isCharging: false,
+      );
+
+      expect(chargingAt40.hasSufficientBattery, isFalse);
+      expect(chargingAt44.hasSufficientBattery, isFalse);
+      expect(dischargingAt45.hasSufficientBattery, isTrue);
+    });
+  });
 
   group('ModemFirmwareUpdateModel', () {
     test('parses Laravel API response payload and resolves relative download_url', () {
@@ -139,6 +424,54 @@ void main() {
       final storage = ModemFirmwareLocalStorage(sharedPreferences: prefs);
 
       expect(await storage.isSnoozed('sam4g.com_5'), isFalse);
+    });
+  });
+
+  group('ModemFirmwareCacheStorage', () {
+    test('verifies cached file once, promotes completed .part, and cleans stale files', () async {
+      final tempDir = await Directory.systemTemp.createTemp('fw_cache_test_');
+      try {
+        final payload = List<int>.generate(2048, (i) => i % 256);
+        final payloadSha = sha256.convert(payload).toString();
+        final update = makeUpdate(
+          releaseId: 12,
+          fileSize: payload.length,
+          fileSha256: payloadSha,
+        );
+
+        final cacheStorage = ModemFirmwareCacheStorage(
+          baseDirProvider: () async => tempDir,
+        );
+
+        // 1. Missing initially
+        expect(await cacheStorage.getVerifiedCachedFile(update), isNull);
+
+        // 2. Completed .part gets promoted automatically to .bin
+        final partFile = await cacheStorage.partFileFor(update);
+        await partFile.writeAsBytes(payload);
+
+        final promoted = await cacheStorage.getVerifiedCachedFile(update);
+        expect(promoted, isNotNull);
+        expect(await promoted!.exists(), isTrue);
+        expect(promoted.path.endsWith('.bin'), isTrue);
+        expect(await partFile.exists(), isFalse);
+
+        // 3. Corrupted cached file is rejected
+        await promoted.writeAsBytes(List<int>.filled(payload.length, 0));
+        expect(await cacheStorage.getVerifiedCachedFile(update), isNull);
+
+        // 4. Stale release files are removed while current release files are kept
+        final cacheDir = await cacheStorage.getCacheDirectory();
+        final oldFile = File('${cacheDir.path}${Platform.pathSeparator}fw_test.sam4g.com_1_old.bin');
+        await oldFile.writeAsBytes([1, 2, 3]);
+        await promoted.writeAsBytes(payload);
+
+        await cacheStorage.cleanupStaleFiles(update);
+        expect(await oldFile.exists(), isFalse);
+        expect(await promoted.exists(), isTrue);
+      } finally {
+        await tempDir.delete(recursive: true);
+      }
     });
   });
 
@@ -448,6 +781,167 @@ void main() {
 
       expect(result, isNull);
     });
+
+    test('resumes partial .part download using HTTP 206 Range and verifies SHA-256', () async {
+      final tempDir = await Directory.systemTemp.createTemp('fw_resume_206_');
+      try {
+        final fullBytes = List<int>.generate(1024, (i) => (i * 7) % 256);
+        final expectedSha = sha256.convert(fullBytes).toString();
+        final firstHalf = fullBytes.sublist(0, 512);
+        final secondHalf = fullBytes.sublist(512);
+
+        final partFile = File('${tempDir.path}${Platform.pathSeparator}fw.bin.part');
+        final targetFile = File('${tempDir.path}${Platform.pathSeparator}fw.bin');
+        await partFile.writeAsBytes(firstHalf);
+
+        String? observedRangeHeader;
+        final mockClient = MockClient.streaming((request, bodyStream) async {
+          observedRangeHeader = request.headers['Range'];
+          return http.StreamedResponse(
+            Stream.value(secondHalf),
+            206,
+            contentLength: secondHalf.length,
+            headers: {
+              'content-range': 'bytes 512-1023/1024',
+              'accept-ranges': 'bytes',
+            },
+          );
+        });
+
+        final ds = ModemFirmwareRemoteDataSource(client: mockClient);
+        int lastReceived = 0;
+        final resultFile = await ds.downloadResumableToPath(
+          downloadUrl: 'https://test.sam4g.com/api/agent/modem-firmware/download/1',
+          targetFile: targetFile,
+          partFile: partFile,
+          expectedSize: fullBytes.length,
+          expectedSha256: expectedSha,
+          onProgress: (received, total, speed) {
+            lastReceived = received;
+          },
+        );
+
+        expect(observedRangeHeader, 'bytes=512-');
+        expect(lastReceived, fullBytes.length);
+        expect(await resultFile.readAsBytes(), fullBytes);
+        expect(await partFile.exists(), isFalse);
+      } finally {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    test('auto-retries after mid-stream disconnect without losing .part progress', () async {
+      final tempDir = await Directory.systemTemp.createTemp('fw_autoretry_');
+      try {
+        final fullBytes = List<int>.generate(1000, (i) => i % 251);
+        final expectedSha = sha256.convert(fullBytes).toString();
+        final targetFile = File('${tempDir.path}${Platform.pathSeparator}fw.bin');
+        final partFile = File('${tempDir.path}${Platform.pathSeparator}fw.bin.part');
+
+        int callCount = 0;
+        String? secondCallRange;
+
+        final mockClient = MockClient.streaming((request, bodyStream) async {
+          callCount++;
+          if (callCount == 1) {
+            // انقطاع الاتصال عند 400 بايت من أصل 1000
+            return http.StreamedResponse(
+              Stream.value(fullBytes.sublist(0, 400)),
+              200,
+              contentLength: fullBytes.length,
+            );
+          }
+          secondCallRange = request.headers['Range'];
+          return http.StreamedResponse(
+            Stream.value(fullBytes.sublist(400)),
+            206,
+            contentLength: 600,
+          );
+        });
+
+        final ds = ModemFirmwareRemoteDataSource(client: mockClient);
+        final result = await ds.downloadResumableToPath(
+          downloadUrl: 'https://test.sam4g.com/api/agent/modem-firmware/download/1',
+          targetFile: targetFile,
+          partFile: partFile,
+          expectedSize: fullBytes.length,
+          expectedSha256: expectedSha,
+          onProgress: (_, _, _) {},
+        );
+
+        expect(callCount, 2);
+        expect(secondCallRange, 'bytes=400-');
+        expect(await result.readAsBytes(), fullBytes);
+      } finally {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    test('overwrites cleanly if server ignores Range and returns 200 OK', () async {
+      final tempDir = await Directory.systemTemp.createTemp('fw_fallback_200_');
+      try {
+        final fullBytes = List<int>.generate(512, (i) => (i + 3) % 256);
+        final expectedSha = sha256.convert(fullBytes).toString();
+        final partFile = File('${tempDir.path}${Platform.pathSeparator}fw.bin.part');
+        final targetFile = File('${tempDir.path}${Platform.pathSeparator}fw.bin');
+        await partFile.writeAsBytes(fullBytes.sublist(0, 128));
+
+        final mockClient = MockClient.streaming((request, bodyStream) async {
+          return http.StreamedResponse(
+            Stream.value(fullBytes),
+            200,
+            contentLength: fullBytes.length,
+          );
+        });
+
+        final ds = ModemFirmwareRemoteDataSource(client: mockClient);
+        final result = await ds.downloadResumableToPath(
+          downloadUrl: 'https://test.sam4g.com/api/agent/modem-firmware/download/1',
+          targetFile: targetFile,
+          partFile: partFile,
+          expectedSize: fullBytes.length,
+          expectedSha256: expectedSha,
+          onProgress: (_, _, _) {},
+        );
+
+        expect(await result.readAsBytes(), fullBytes);
+      } finally {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    test('distinguishes Nginx Basic Auth 401 from HMAC signature failure on download', () async {
+      final tempDir = await Directory.systemTemp.createTemp('fw_basic_401_');
+      try {
+        final mockClient = MockClient.streaming((request, bodyStream) async {
+          return http.StreamedResponse(
+            Stream.value(utf8.encode('401 Authorization Required')),
+            401,
+            headers: {
+              'www-authenticate': 'Basic realm="Restricted Staging Area"',
+              'content-type': 'text/html',
+            },
+          );
+        });
+
+        final ds = ModemFirmwareRemoteDataSource(client: mockClient);
+        await expectLater(
+          ds.downloadResumableToPath(
+            downloadUrl: 'https://test.sam4g.com/api/agent/modem-firmware/download/1',
+            targetFile: File('${tempDir.path}${Platform.pathSeparator}fw.bin'),
+            partFile: File('${tempDir.path}${Platform.pathSeparator}fw.bin.part'),
+            expectedSize: 1024,
+            expectedSha256: '',
+            onProgress: (_, _, _) {},
+          ),
+          throwsA(
+            predicate((e) => e.toString().contains('Nginx Basic Auth')),
+          ),
+        );
+      } finally {
+        await tempDir.delete(recursive: true);
+      }
+    });
   });
 
   group('ModemLocalFirmwareDataSource', () {
@@ -462,10 +956,28 @@ void main() {
       );
     });
 
+    test('refreshBatteryStrict reads latest capacity and charging flag', () async {
+      final mockClient = MockClient((request) async {
+        expect(request.url.queryParameters['path'], 'aoc');
+        expect(request.url.queryParameters['method'], 'get_bat_info');
+        return http.Response('{"capacity": 42, "status": 1}', 200);
+      });
+
+      final ds = ModemLocalFirmwareDataSource(
+        rawClient: mockClient,
+        sessionIdProvider: ({bool forceRenew = false}) async => 'TEST_CGISID',
+      );
+
+      final refreshed = await ds.refreshBatteryStrict(sampleIdentity);
+      expect(refreshed.batteryCapacity, 42);
+      expect(refreshed.isCharging, isTrue);
+      expect(refreshed.hasSufficientBattery, isFalse);
+    });
+
     test('uploads firmware in 1MB chunks with total size in first Content-Type header', () async {
       final tempDir = await Directory.systemTemp.createTemp('fw_test_');
       try {
-        const totalSize = 1024 * 1024 + 512; // 1MB + 512B => 2 chunks
+        const totalSize = 256 * 1024 + 512; // 256KB + 512B => 2 chunks
         final binFile = File('${tempDir.path}${Platform.pathSeparator}test.bin');
         await binFile.writeAsBytes(List<int>.filled(totalSize, 0xAB));
 
@@ -495,58 +1007,309 @@ void main() {
           '/file.cgi?Action=Upload&file=upgrade',
           '/file.cgi?Action=Upload&file=upgrade',
         ]);
-        expect(capturedSizes, [1024 * 1024, 512]);
+        expect(capturedSizes, [256 * 1024, 512]);
         expect(capturedHeaders[0]['Content-Type'], 'application/octet-stream, $totalSize');
         expect(capturedHeaders[1]['Content-Type'], 'application/octet-stream');
         expect(capturedHeaders[0]['Cookie'], 'CGISID=TEST_CGISID');
+        expect(capturedHeaders[0]['X-Requested-With'], 'XMLHttpRequest');
+        expect(capturedHeaders[0]['Referer'], 'http://mobile.router/html/firmware.html');
         expect(progressValues.last, 1.0);
+      } finally {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    test('uploads via direct non-keep-alive HttpClient socket with adaptive chunk step-down on abrupt close', () async {
+      final tempDir = await Directory.systemTemp.createTemp('fw_direct_socket_');
+      try {
+        const totalSize = 256 * 1024 + 100;
+        final payload = List<int>.generate(totalSize, (i) => i % 256);
+        final binFile = File('${tempDir.path}${Platform.pathSeparator}direct.bin');
+        await binFile.writeAsBytes(payload);
+
+        int uploadRequests = 0;
+        int clearStateCalls = 0;
+        final capturedRecords = <_CapturedDirectReq>[];
+        final receivedBody = <int>[];
+
+        final mockControlClient = MockClient((request) async {
+          if (request.url.queryParameters['method'] == 'clear_failed_state') {
+            clearStateCalls++;
+          }
+          return http.Response('{}', 200);
+        });
+
+        final dsDirect = ModemLocalFirmwareDataSource(
+          rawClient: mockControlClient,
+          enablePacketPacing: false,
+          directHttpClientFactory: () => _FakeDirectHttpClient((req) async {
+            uploadRequests++;
+            if (uploadRequests == 1) {
+              throw const HttpException('Connection closed before full header was received');
+            }
+            capturedRecords.add(req);
+            receivedBody.addAll(req.body);
+            return _FakeHttpClientResponse(200, utf8.encode('<upload_status>0</upload_status>'));
+          }),
+          sessionIdProvider: ({bool forceRenew = false}) async => 'DIRECT_SID',
+        );
+
+        final progressHistory = <double>[];
+        await dsDirect.uploadFirmwareFile(
+          binFile,
+          onProgress: progressHistory.add,
+        );
+
+        expect(clearStateCalls, 1); // cleared even when chunk0 (offset 0) failed
+        // Attempt 1 (256KB) dropped -> Attempt 2 steps down to 64KB => 5 chunks (4 x 64KB + 100B)
+        expect(uploadRequests, 6);
+        expect(capturedRecords.length, 5);
+        expect(capturedRecords[0].persistentConnection, isFalse);
+        expect(capturedRecords[0].bufferOutput, isFalse);
+        expect(capturedRecords[0].headers['connection'], 'close');
+        expect(capturedRecords[0].headers['cookie'], 'CGISID=DIRECT_SID');
+        expect(capturedRecords[0].headers['x-requested-with'], 'XMLHttpRequest');
+        expect(capturedRecords[0].headers['referer'], 'http://mobile.router/html/firmware.html');
+        expect(capturedRecords[0].headers['content-type'], 'application/octet-stream, $totalSize');
+        expect(capturedRecords[1].headers['content-type'], 'application/octet-stream');
+        expect(capturedRecords[0].contentLength, 64 * 1024);
+        expect(capturedRecords[1].contentLength, 64 * 1024);
+        expect(capturedRecords[4].contentLength, 100);
+        expect(receivedBody, payload);
+        expect(progressHistory.length, greaterThan(5));
+        expect(progressHistory.last, 1.0);
+      } finally {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    test('switches directly to 64KB->32KB small-frame paced mode when weak Wi-Fi is signaled', () async {
+      final tempDir = await Directory.systemTemp.createTemp('fw_weak_wifi_');
+      try {
+        const totalSize = 70 * 1024;
+        final payload = List<int>.generate(totalSize, (i) => i % 256);
+        final binFile = File('${tempDir.path}${Platform.pathSeparator}weak.bin');
+        await binFile.writeAsBytes(payload);
+
+        int reqCount = 0;
+        final sizes = <int>[];
+        final received = <int>[];
+        final ds = ModemLocalFirmwareDataSource(
+          enablePacketPacing: false,
+          directHttpClientFactory: () => _FakeDirectHttpClient((req) async {
+            reqCount++;
+            if (reqCount == 1) {
+              throw TimeoutException('Future not completed');
+            }
+            sizes.add(req.contentLength);
+            received.addAll(req.body);
+            return _FakeHttpClientResponse(200, utf8.encode('<upload_status>0</upload_status>'));
+          }),
+          sessionIdProvider: ({bool forceRenew = false}) async => 'WEAK_SID',
+        );
+
+        await ds.uploadFirmwareFile(
+          binFile,
+          preferResilientWifi: true,
+          onProgress: (_) {},
+        );
+
+        // Resilient Attempt 1 (64KB) timed out -> Attempt 2 (32KB): 32KB + 32KB + 6KB
+        expect(sizes, [32 * 1024, 32 * 1024, 6 * 1024]);
+        expect(received, payload);
       } finally {
         await tempDir.delete(recursive: true);
       }
     });
   });
 
-  group('CheckModemFirmwareUpdateUseCase', () {
-    test('respects snooze for automatic checks and ignores snooze when ignoreSnooze=true', () async {
-      const update = ModemFirmwareUpdateEntity(
-        releaseId: 3,
-        title: 'تحديث',
-        message: 'رسالة',
-        targetAndroidVersion: '17',
-        modemModel: 'M56',
-        targetModemVersion: 'Mobile.Router.B19',
-        currentModemVersion: 'Mobile.Router.B15',
-        downloadUrl: 'https://sam4g.com/api/agent/modem-firmware/download/3',
-        fileName: 'fw.bin',
-        fileSize: 1024,
-        fileSha256: '',
-        isMandatory: false,
-        remindAfterHours: 24,
-        sourceHost: 'sam4g.com',
-      );
+  group('UseCases & Repository safety rules', () {
+    test('CheckModemFirmwareUpdateUseCase reports cached readiness and snooze behavior', () async {
+      final tempDir = await Directory.systemTemp.createTemp('fw_usecase_');
+      try {
+        final cached = File('${tempDir.path}${Platform.pathSeparator}ready.bin');
+        await cached.writeAsBytes([1, 2, 3, 4]);
 
+        final update = makeUpdate(releaseId: 3, fileSize: 4);
+        final repo = _FakeModemFirmwareRepository(
+          identity: sampleIdentity,
+          update: update,
+          snoozed: true,
+          cachedFile: cached,
+        );
+        final useCase = CheckModemFirmwareUpdateUseCase(repository: repo);
+
+        final autoResult = await useCase.execute(
+          androidVersion: '17',
+          androidSdk: 37,
+          appVersion: '1.0.4+13',
+          ignoreSnooze: false,
+        );
+        expect(autoResult.isSnoozed, isTrue);
+        expect(autoResult.isDownloadedAndReady, isTrue);
+
+        final manualResult = await useCase.execute(
+          androidVersion: '17',
+          androidSdk: 37,
+          appVersion: '1.0.4+13',
+          ignoreSnooze: true,
+        );
+        expect(manualResult.isSnoozed, isFalse);
+        expect(manualResult.isDownloadedAndReady, isTrue);
+      } finally {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    test('Download and Install use cases delegate cleanly', () async {
+      final update = makeUpdate();
       final repo = _FakeModemFirmwareRepository(
         identity: sampleIdentity,
         update: update,
-        snoozed: true,
       );
-      final useCase = CheckModemFirmwareUpdateUseCase(repository: repo);
+      final downloadUC = DownloadModemFirmwareUseCase(repository: repo);
+      final installUC = InstallModemFirmwareUseCase(repository: repo);
 
-      final autoResult = await useCase.execute(
-        androidVersion: '17',
-        androidSdk: 37,
-        appVersion: '1.0.4+13',
-        ignoreSnooze: false,
-      );
-      expect(autoResult.isSnoozed, isTrue);
+      await downloadUC.execute(update: update).drain<void>();
+      await installUC.execute(update: update, identity: sampleIdentity).drain<void>();
 
-      final manualResult = await useCase.execute(
-        androidVersion: '17',
-        androidSdk: 37,
-        appVersion: '1.0.4+13',
-        ignoreSnooze: true,
-      );
-      expect(manualResult.isSnoozed, isFalse);
+      expect(repo.downloadCalled, isTrue);
+      expect(repo.installCalled, isTrue);
+    });
+
+    test('ModemFirmwareRepositoryImpl skips download if cached and blocks install when battery < 45% even if charging', () async {
+      final tempDir = await Directory.systemTemp.createTemp('fw_repo_safety_');
+      try {
+        SharedPreferences.setMockInitialValues({});
+        final prefs = await SharedPreferences.getInstance();
+        final payload = List<int>.generate(256, (i) => i);
+        final payloadSha = sha256.convert(payload).toString();
+        final update = makeUpdate(
+          releaseId: 9,
+          fileSize: payload.length,
+          fileSha256: payloadSha,
+        );
+
+        final cacheStorage = ModemFirmwareCacheStorage(
+          baseDirProvider: () async => tempDir,
+        );
+        final target = await cacheStorage.targetFileFor(update);
+        await target.writeAsBytes(payload);
+
+        int remoteCalls = 0;
+        int uploadCalls = 0;
+
+        final remoteMock = MockClient((request) async {
+          remoteCalls++;
+          return http.Response('should not download', 500);
+        });
+
+        final localMock = MockClient((request) async {
+          if (request.url.path == '/api.cgi' &&
+              request.url.queryParameters['method'] == 'get_bat_info') {
+            return http.Response('{"capacity": 42, "status": 1}', 200);
+          }
+          if (request.url.path == '/file.cgi') {
+            uploadCalls++;
+          }
+          return http.Response('{}', 200);
+        });
+
+        final bridge = _FakeBackgroundBridge();
+        final repo = ModemFirmwareRepositoryImpl(
+          remoteDataSource: ModemFirmwareRemoteDataSource(client: remoteMock),
+          localFirmwareDataSource: ModemLocalFirmwareDataSource(
+            rawClient: localMock,
+            sessionIdProvider: ({bool forceRenew = false}) async => 'CGISID',
+          ),
+          localStorage: ModemFirmwareLocalStorage(sharedPreferences: prefs),
+          cacheStorage: cacheStorage,
+          backgroundBridge: bridge,
+        );
+
+        // 1. Download-once: returns cached readyToInstall immediately without remote HTTP calls
+        final dlEvents = await repo.downloadFirmware(update: update).toList();
+        expect(remoteCalls, 0);
+        expect(dlEvents.last.stage, FirmwareInstallStage.readyToInstall);
+
+        // 2. Install blocked when battery is 42% even though charger is connected (status: 1)
+        await expectLater(
+          repo.installCachedFirmware(update: update, identity: sampleIdentity).drain<void>(),
+          throwsA(
+            predicate((e) => e.toString().contains('45%')),
+          ),
+        );
+        expect(uploadCalls, 0);
+      } finally {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    test('ModemFirmwareRepositoryImpl binds and unbinds modem Wi-Fi and clears stale state around install', () async {
+      final tempDir = await Directory.systemTemp.createTemp('fw_repo_bind_');
+      try {
+        SharedPreferences.setMockInitialValues({});
+        final prefs = await SharedPreferences.getInstance();
+        final payload = List<int>.generate(256, (i) => i % 256);
+        final payloadSha = sha256.convert(payload).toString();
+        final update = makeUpdate(
+          releaseId: 10,
+          fileSize: payload.length,
+          fileSha256: payloadSha,
+        );
+
+        final cacheStorage = ModemFirmwareCacheStorage(
+          baseDirProvider: () async => tempDir,
+        );
+        final target = await cacheStorage.targetFileFor(update);
+        await target.writeAsBytes(payload);
+
+        final apiMethods = <String>[];
+        final localMock = MockClient((request) async {
+          if (request.url.path == '/api.cgi') {
+            final method = request.url.queryParameters['method'] ?? '';
+            apiMethods.add(method);
+            if (method == 'get_bat_info') {
+              return http.Response('{"capacity": 80, "status": 0}', 200);
+            }
+            if (method == 'new_query') {
+              return http.Response('{"response": "success"}', 200);
+            }
+            return http.Response('{}', 200);
+          }
+          if (request.url.path == '/file.cgi') {
+            return http.Response('<upload_status>0</upload_status>', 200);
+          }
+          return http.Response('{}', 200);
+        });
+
+        final bridge = _FakeBackgroundBridge();
+        final repo = ModemFirmwareRepositoryImpl(
+          remoteDataSource: ModemFirmwareRemoteDataSource(
+            client: MockClient((_) async => http.Response('', 500)),
+          ),
+          localFirmwareDataSource: ModemLocalFirmwareDataSource(
+            rawClient: localMock,
+            sessionIdProvider: ({bool forceRenew = false}) async => 'CGISID',
+          ),
+          localStorage: ModemFirmwareLocalStorage(sharedPreferences: prefs),
+          cacheStorage: cacheStorage,
+          backgroundBridge: bridge,
+        );
+
+        final events = await repo
+            .installCachedFirmware(update: update, identity: sampleIdentity)
+            .toList();
+
+        expect(events.last.stage, FirmwareInstallStage.completed);
+        expect(bridge.processBoundToWifi, isTrue);
+        expect(bridge.processUnboundFromWifi, isTrue);
+        expect(bridge.locksAcquired, isTrue);
+        expect(bridge.locksReleased, isTrue);
+        expect(apiMethods, contains('clear_failed_state'));
+      } finally {
+        await tempDir.delete(recursive: true);
+      }
     });
   });
 }

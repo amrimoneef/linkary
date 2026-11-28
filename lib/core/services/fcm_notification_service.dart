@@ -1,7 +1,6 @@
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'dart:ui';
 import 'package:get/get.dart';
@@ -9,6 +8,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../features/notifications/domain/entities/notification_entity.dart';
 import '../../features/notifications/presentation/controllers/notifications_controller.dart';
 import '../../features/connected_devices/infrastructure/services/device_notification_service.dart';
+import '../../features/modem_firmware_update/infrastructure/services/firmware_background_download_bridge.dart';
 
 @pragma('vm:entry-point')
 Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
@@ -136,6 +136,10 @@ class FcmNotificationService {
     await _localNotificationsPlugin.initialize(
       settings: initSettings,
       onDidReceiveNotificationResponse: (NotificationResponse response) {
+        if (response.payload == FirmwareBackgroundDownloadBridge.firmwareNotificationPayload) {
+          FirmwareBackgroundDownloadBridge.handleNotificationPayload(response.payload);
+          return;
+        }
         if (response.actionId != null && response.actionId!.isNotEmpty) {
           DeviceNotificationService.onDeviceNotificationBackgroundAction(response);
           return;

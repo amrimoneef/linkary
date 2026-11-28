@@ -11,6 +11,7 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:get/get.dart';
 
 import '../../main.dart';
+import '../utils/session_helper.dart';
 import '../../features/connected_devices/infrastructure/services/device_notification_service.dart';
 
 const String batteryMonitorTask = "batteryMonitorTask";
@@ -50,6 +51,7 @@ class BatteryMonitorService {
   static Timer? _foregroundQuotaTimer;
 
   static Future<void> checkBatteryAndNotify() async {
+    if (SessionHelper.isFirmwareInstallInProgress) return;
     try {
       // debugPrint('🔋 [BATTERY_MONITOR] checkBatteryAndNotify started');
       final prefs = await SharedPreferences.getInstance();
@@ -184,6 +186,7 @@ class BatteryMonitorService {
   }
 
   static Future<void> checkQuotaAndNotify() async {
+    if (SessionHelper.isFirmwareInstallInProgress) return;
     try {
       final prefs = await SharedPreferences.getInstance();
       final quotaEnabled = prefs.getBool('quota_monitor_enabled') ?? true;
@@ -356,7 +359,6 @@ class BatteryMonitorService {
   static Future<void> initialize() async {
     await Workmanager().initialize(
       callbackDispatcher,
-      isInDebugMode: false,
     );
     // بدء المراقبة السريعة أثناء فتح التطبيق
     startForegroundMonitoring();

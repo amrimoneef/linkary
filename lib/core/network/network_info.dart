@@ -16,12 +16,12 @@ class NetworkInfoImpl implements NetworkInfo {
     try {
       final response = await client.get(
         Uri.parse(AppConstants.modemBaseUrl),
-      ).timeout(const Duration(seconds: 1));
+      ).timeout(const Duration(seconds: 3));
       
       return response.statusCode >= 200 && response.statusCode < 500;
     } catch (_) {
       try {
-        final socket = await Socket.connect('192.168.8.1', 80, timeout: const Duration(seconds: 1));
+        final socket = await Socket.connect('192.168.8.1', 80, timeout: const Duration(seconds: 3));
         socket.destroy();
         return true;
       } catch (_) {

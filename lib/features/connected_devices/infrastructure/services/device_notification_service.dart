@@ -5,6 +5,7 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:http/http.dart' as http;
 import 'package:crypto/crypto.dart';
 import 'package:linkary/core/network/session_manager.dart';
+import 'package:linkary/features/modem_firmware_update/infrastructure/services/firmware_background_download_bridge.dart';
 
 /// معالج خلفي عام ومستقل يتم استدعاؤه مباشرة من نظام أندرويد
 @pragma('vm:entry-point')
@@ -127,6 +128,11 @@ class DeviceNotificationService {
 
   /// استجابة الإشعار عندما يكون التطبيق في المقدمة
   static void _onForegroundNotificationResponse(NotificationResponse response) {
+    if (response.payload == FirmwareBackgroundDownloadBridge.firmwareNotificationPayload) {
+      FirmwareBackgroundDownloadBridge.handleNotificationPayload(response.payload);
+      return;
+    }
+
     final actionId = response.actionId;
     if (actionId != null && actionId.isNotEmpty) {
       // تم النقر على أحد أزرار الإجراءات أثناء فتح التطبيق

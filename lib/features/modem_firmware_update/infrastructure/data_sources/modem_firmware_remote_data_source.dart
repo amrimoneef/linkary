@@ -1,13 +1,14 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
-import 'package:path_provider/path_provider.dart';
 
 import '../../domain/entities/modem_firmware_update_entity.dart';
 import '../models/modem_firmware_update_model.dart';
+import 'modem_firmware_cache_storage.dart';
 
 class _EndpointProbeResult {
   final bool succeeded;
@@ -37,6 +38,7 @@ class ModemFirmwareRemoteDataSource {
 
   final http.Client client;
   final List<String> checkEndpoints;
+  bool _cancelRequested = false;
 
   ModemFirmwareRemoteDataSource({
     http.Client? client,
@@ -76,6 +78,10 @@ class ModemFirmwareRemoteDataSource {
       'X-App-Package': appPackageId,
       'Accept': accept,
     };
+  }
+
+  void requestCancelDownload() {
+    _cancelRequested = true;
   }
 
   /// فحص التحديثات بالتوازي عبر الخادمين (sam4g.com و test.sam4g.com) مع الحفاظ على الأولوية
@@ -146,6 +152,12 @@ class ModemFirmwareRemoteDataSource {
       // إذا كانت ساعة الجهاز متقدمة/متأخرة عن ساعة السيرفر بأكثر من 5 دقائق،
       // نعيد التوقيع تلقائياً باستخدام ترويسة Date القادمة من السيرفر لمرة واحدة.
       if (response.statusCode == 401) {
+        final wwwAuth = response.headers['www-authenticate'] ?? '';
+        if (wwwAuth.toLowerCase().contains('basic')) {
+          return _EndpointProbeResult.failure(
+            Exception('الخادم (${baseUri.host}) محمي بمصادقة Nginx Basic Auth.'),
+          );
+        }
         final serverNow = _parseServerDateHeader(response.headers['date']);
         if (serverNow != null) {
           response = await client
@@ -219,96 +231,231 @@ class ModemFirmwareRemoteDataSource {
     }
   }
 
-  /// تنزيل ملف .bin إلى مجلد مؤقت مع التوقيع الرقمي وحساب التقدم
-  Future<File> downloadFirmwareFile({
-    required ModemFirmwareUpdateEntity update,
-    required void Function(double progress) onProgress,
+  /// تنزيل ملف .bin إلى المسار الدائم مع دعم HTTP Range 206 والاستكمال وحفظ .part
+  /// وإعادة المحاولة التلقائية وحساب السرعة والتحقق من SHA-256.
+  Future<File> downloadResumableToPath({
+    required String downloadUrl,
+    required File targetFile,
+    required File partFile,
+    required int expectedSize,
+    required String expectedSha256,
+    required void Function(int receivedBytes, int totalBytes, int speedBps) onProgress,
+    int maxAttempts = 6,
   }) async {
-    final uri = Uri.parse(update.downloadUrl);
-    final request = http.Request('GET', uri)
-      ..headers.addAll(
-        buildSignedHeaders(uri, accept: 'application/octet-stream'),
-      );
+    _cancelRequested = false;
 
-    var streamedResponse =
-        await client.send(request).timeout(const Duration(seconds: 30));
+    if (await ModemFirmwareCacheStorage.verifyFile(
+      targetFile,
+      expectedSize: expectedSize,
+      expectedSha256: expectedSha256,
+    )) {
+      final sz = await targetFile.length();
+      onProgress(sz, sz, 0);
+      return targetFile;
+    }
 
-    if (streamedResponse.statusCode == 401) {
-      final serverNow = _parseServerDateHeader(streamedResponse.headers['date']);
-      if (serverNow != null) {
-        await streamedResponse.stream.drain<void>();
-        final retryRequest = http.Request('GET', uri)
-          ..headers.addAll(
-            buildSignedHeaders(
-              uri,
-              accept: 'application/octet-stream',
-              now: serverNow,
-            ),
-          );
-        streamedResponse =
-            await client.send(retryRequest).timeout(const Duration(seconds: 30));
+    await targetFile.parent.create(recursive: true);
+
+    Duration serverClockOffset = Duration.zero;
+    Object? lastError;
+
+    for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (_cancelRequested) {
+        throw Exception('تم إلغاء التنزيل.');
       }
-    }
 
-    if (streamedResponse.statusCode == 401) {
-      throw Exception('فشل التحقق الأمني أثناء طلب ملف التحديث.');
-    }
+      int existingBytes = await partFile.exists() ? await partFile.length() : 0;
+      if (expectedSize > 0 && existingBytes > expectedSize) {
+        await partFile.delete();
+        existingBytes = 0;
+      }
 
-    if (streamedResponse.statusCode == 429) {
-      throw Exception('تم تجاوز حد تنزيل التحديثات المسموح، يرجى المحاولة لاحقاً.');
-    }
-
-    if (streamedResponse.statusCode != 200) {
-      throw Exception(
-          'تعذر تنزيل ملف التحديث من الخادم (${streamedResponse.statusCode})');
-    }
-
-    final tempDir = await getTemporaryDirectory();
-    final safeKey = update.snoozeKey.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
-    final filePath =
-        '${tempDir.path}${Platform.pathSeparator}modem_fw_$safeKey.bin';
-    final targetFile = File(filePath);
-    if (await targetFile.exists()) {
-      await targetFile.delete();
-    }
-
-    final totalBytes = streamedResponse.contentLength ?? update.fileSize;
-    int receivedBytes = 0;
-
-    final sink = targetFile.openWrite();
-    try {
-      await for (final chunk in streamedResponse.stream) {
-        sink.add(chunk);
-        receivedBytes += chunk.length;
-        if (totalBytes > 0) {
-          onProgress((receivedBytes / totalBytes).clamp(0.0, 1.0));
+      // إذا اكتمل حجم .part مسبقاً، نتحقق مباشرة دون أي اتصال
+      if (expectedSize > 0 && existingBytes == expectedSize) {
+        if (await ModemFirmwareCacheStorage.verifyFile(
+          partFile,
+          expectedSize: expectedSize,
+          expectedSha256: expectedSha256,
+        )) {
+          if (await targetFile.exists()) await targetFile.delete();
+          return await partFile.rename(targetFile.path);
+        } else {
+          await partFile.delete();
+          existingBytes = 0;
         }
       }
-      await sink.flush();
-    } catch (e) {
-      await sink.close();
-      if (await targetFile.exists()) {
-        await targetFile.delete();
+
+      IOSink? sink;
+      try {
+        final uri = Uri.parse(downloadUrl);
+        http.StreamedResponse streamedResponse = await _sendSignedDownloadRequest(
+          uri,
+          existingBytes: existingBytes,
+          now: DateTime.now().add(serverClockOffset),
+        );
+
+        if (streamedResponse.statusCode == 401) {
+          final wwwAuth = streamedResponse.headers['www-authenticate'] ?? '';
+          if (wwwAuth.toLowerCase().contains('basic')) {
+            await streamedResponse.stream.drain<void>();
+            throw Exception(
+              'مسار تنزيل التحديث محمي بمصادقة الخادم (Nginx Basic Auth).',
+            );
+          }
+          final serverNow = _parseServerDateHeader(streamedResponse.headers['date']);
+          await streamedResponse.stream.drain<void>();
+          if (serverNow != null) {
+            serverClockOffset = serverNow.difference(DateTime.now());
+            streamedResponse = await _sendSignedDownloadRequest(
+              uri,
+              existingBytes: existingBytes,
+              now: serverNow,
+            );
+          }
+        }
+
+        if (streamedResponse.statusCode == 416) {
+          await streamedResponse.stream.drain<void>();
+          if (await partFile.exists()) await partFile.delete();
+          continue;
+        }
+
+        if (streamedResponse.statusCode == 401) {
+          await streamedResponse.stream.drain<void>();
+          throw Exception('فشل التحقق الأمني أثناء طلب ملف التحديث.');
+        }
+
+        if (streamedResponse.statusCode == 429) {
+          await streamedResponse.stream.drain<void>();
+          throw Exception('تم تجاوز حد تنزيل التحديثات المسموح، يرجى المحاولة لاحقاً.');
+        }
+
+        if (streamedResponse.statusCode != 200 &&
+            streamedResponse.statusCode != 206) {
+          await streamedResponse.stream.drain<void>();
+          throw Exception(
+              'تعذر تنزيل ملف التحديث من الخادم (${streamedResponse.statusCode})');
+        }
+
+        final isPartial = streamedResponse.statusCode == 206;
+        final appendMode = isPartial && existingBytes > 0;
+        final startOffset = appendMode ? existingBytes : 0;
+        final contentLen = streamedResponse.contentLength;
+        final totalBytes = expectedSize > 0
+            ? expectedSize
+            : (contentLen != null && contentLen > 0 ? startOffset + contentLen : 0);
+
+        int receivedBytes = startOffset;
+        int windowBytes = 0;
+        final stopwatch = Stopwatch()..start();
+        int lastEmitMs = 0;
+
+        sink = partFile.openWrite(
+          mode: appendMode ? FileMode.append : FileMode.write,
+        );
+
+        await for (final chunk in streamedResponse.stream.timeout(
+          const Duration(seconds: 30),
+        )) {
+          if (_cancelRequested) {
+            throw Exception('تم إلغاء التنزيل.');
+          }
+          sink.add(chunk);
+          receivedBytes += chunk.length;
+          windowBytes += chunk.length;
+
+          final elapsedMs = stopwatch.elapsedMilliseconds;
+          if (elapsedMs - lastEmitMs >= 350 ||
+              (totalBytes > 0 && receivedBytes >= totalBytes)) {
+            final secs = elapsedMs / 1000.0;
+            final speedBps = secs > 0.1 ? (windowBytes / secs).round() : 0;
+            onProgress(receivedBytes, totalBytes, speedBps);
+            lastEmitMs = elapsedMs;
+            if (elapsedMs >= 2000) {
+              windowBytes = 0;
+              stopwatch.reset();
+              stopwatch.start();
+              lastEmitMs = 0;
+            }
+          }
+        }
+
+        await sink.flush();
+        await sink.close();
+        sink = null;
+
+        if (_cancelRequested) {
+          throw Exception('تم إلغاء التنزيل.');
+        }
+
+        final actualLength = await partFile.length();
+        if (actualLength <= 0 || (expectedSize > 0 && actualLength != expectedSize)) {
+          lastError = Exception('انقطع الاتصال قبل اكتمال التنزيل، سيتم الاستئناف تلقائياً.');
+          if (attempt < maxAttempts) {
+            await Future.delayed(Duration(seconds: min(attempt * 2, 8)));
+            continue;
+          }
+          throw lastError;
+        }
+
+        final isValid = await ModemFirmwareCacheStorage.verifyFile(
+          partFile,
+          expectedSize: expectedSize,
+          expectedSha256: expectedSha256,
+        );
+        if (!isValid) {
+          await partFile.delete();
+          lastError = Exception('فشل التحقق من سلامة ملف التحديث (SHA-256).');
+          if (attempt < maxAttempts) {
+            await Future.delayed(Duration(seconds: min(attempt * 2, 8)));
+            continue;
+          }
+          throw lastError;
+        }
+
+        if (await targetFile.exists()) {
+          await targetFile.delete();
+        }
+        return await partFile.rename(targetFile.path);
+      } catch (e) {
+        if (sink != null) {
+          try {
+            await sink.flush();
+            await sink.close();
+          } catch (_) {}
+        }
+        if (_cancelRequested ||
+            e.toString().contains('فشل التحقق الأمني') ||
+            e.toString().contains('Nginx Basic Auth') ||
+            e.toString().contains('تجاوز حد تنزيل')) {
+          rethrow;
+        }
+        lastError = e;
+        debugPrint('⚠️ [ModemFirmwareRemote] Download attempt $attempt failed: $e');
+        if (attempt < maxAttempts) {
+          await Future.delayed(Duration(seconds: min(attempt * 2, 8)));
+        }
       }
-      rethrow;
-    }
-    await sink.close();
-
-    if (receivedBytes == 0) {
-      if (await targetFile.exists()) await targetFile.delete();
-      throw Exception('ملف التحديث الذي تم تنزيله فارغ.');
     }
 
-    return targetFile;
+    throw lastError ?? Exception('تعذر إكمال تنزيل التحديث.');
   }
 
-  Future<bool> verifyFileSha256(File file, String expectedSha256) async {
-    if (expectedSha256.trim().isEmpty) {
-      return true;
+  Future<http.StreamedResponse> _sendSignedDownloadRequest(
+    Uri uri, {
+    required int existingBytes,
+    required DateTime now,
+  }) {
+    final headers = buildSignedHeaders(
+      uri,
+      accept: 'application/octet-stream',
+      now: now,
+    );
+    if (existingBytes > 0) {
+      headers['Range'] = 'bytes=$existingBytes-';
     }
-    final digest = await sha256.bind(file.openRead()).first;
-    return digest.toString().toLowerCase() ==
-        expectedSha256.trim().toLowerCase();
+    final request = http.Request('GET', uri)..headers.addAll(headers);
+    return client.send(request).timeout(const Duration(seconds: 30));
   }
 
   static DateTime? _parseServerDateHeader(String? rawDate) {

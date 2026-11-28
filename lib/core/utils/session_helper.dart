@@ -6,12 +6,19 @@ import '../widgets/custom_snackbar.dart';
 class SessionHelper {
   static bool _isLoggingOut = false;
   static bool _isRenewing = false;
+  static bool isFirmwareInstallInProgress = false;
 
   /// يتحقق مما إذا كان الخطأ ناتجاً عن انتهاء الجلسة أو فصل الاتصال بالمودم
   /// يحاول التجديد التلقائي أولاً قبل طرد المستخدم
   /// يُرجع true إذا كان خطأ جلسة/اتصال وتمت المعالجة، ويرجع false خلاف ذلك
   static bool handleSessionError(dynamic error) {
     if (error == null) return false;
+    if (isFirmwareInstallInProgress) {
+      if (kDebugMode) {
+        debugPrint('🛡️ [SessionHelper] Ignored error during active firmware update: $error');
+      }
+      return false;
+    }
     
     // 🛡️ حماية حاسمة: إذا لم يكن المستخدم قد سجل دخوله بعد (أثناء شاشة البداية، معالج البدء، أو شاشة الدخول)
     // لا نقوم بأي محاولة تجديد أو طرد أو إظهار رسالة "انتهت صلاحية الجلسة" إطلاقاً

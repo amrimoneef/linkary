@@ -10,7 +10,7 @@ class InstallModemFirmwareUseCase {
     required ModemFirmwareUpdateEntity update,
     required ModemDeviceIdentity identity,
   }) {
-    return repository.downloadAndInstallFirmware(
+    return repository.installCachedFirmware(
       update: update,
       identity: identity,
     );
