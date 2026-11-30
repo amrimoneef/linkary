@@ -52,3 +52,4 @@ app.*.map.json
 /debug-info/
 # Widget Preview related
 .widget_preview/
+devtools_options.yaml
