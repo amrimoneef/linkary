@@ -99,6 +99,12 @@ class _FakeModemFirmwareRepository implements ModemFirmwareRepository {
       message: 'تم التثبيت',
     );
   }
+
+  @override
+  Future<void> reportFirmwareStatus(ModemFirmwareStatusReport report) async {}
+
+  @override
+  Future<void> flushPendingReports() async {}
 }
 
 class _FakeBackgroundBridge extends FirmwareBackgroundDownloadBridge {
@@ -646,6 +652,59 @@ void main() {
       expect(result, isNull);
     });
 
+    test('includes modem_imei in check query params when valid 15-digit IMEI exists and omits it when missing', () async {
+      final capturedRequests = <http.Request>[];
+      final mockClient = MockClient((request) async {
+        capturedRequests.add(request);
+        return http.Response.bytes(
+          utf8.encode(jsonEncode({
+            'success': true,
+            'update_available': false,
+            'data': null,
+          })),
+          200,
+          headers: {'content-type': 'application/json'},
+        );
+      });
+
+      final ds = ModemFirmwareRemoteDataSource(
+        client: mockClient,
+        checkEndpoints: const ['https://test.sam4g.com/api/agent/modem-firmware/check'],
+      );
+
+      final identityWithImei = sampleIdentity.copyWith(imei: ' 861234567890123 ');
+      await ds.checkForUpdate(
+        androidVersion: '17',
+        androidSdk: 37,
+        modemIdentity: identityWithImei,
+        appVersion: '1.0.5',
+      );
+
+      final identityWithoutImei = sampleIdentity.copyWith(imei: 'N/A');
+      await ds.checkForUpdate(
+        androidVersion: '17',
+        androidSdk: 37,
+        modemIdentity: identityWithoutImei,
+        appVersion: '1.0.5',
+      );
+
+      expect(capturedRequests.length, 2);
+      final reqWithImei = capturedRequests[0];
+      expect(reqWithImei.url.queryParameters['modem_imei'], '861234567890123');
+      expect(reqWithImei.url.queryParameters['modem_sn'], 'M561025610009192');
+
+      // Verify X-App-Signature continues signing only {ts}:{nonce}:/api/agent/modem-firmware/check
+      final ts = reqWithImei.headers['X-Timestamp']!;
+      final nonce = reqWithImei.headers['X-Request-Nonce']!;
+      final expectedSig = Hmac(
+        sha256,
+        utf8.encode('linkary_mobile_firmware_secure_salt_2026'),
+      ).convert(utf8.encode('$ts:$nonce:/api/agent/modem-firmware/check')).toString();
+      expect(reqWithImei.headers['X-App-Signature'], expectedSig);
+
+      expect(capturedRequests[1].url.queryParameters.containsKey('modem_imei'), isFalse);
+    });
+
     test('throws only when ALL servers fail', () async {
       final mockClient = MockClient((request) async {
         return http.Response('Service Unavailable', 503);
@@ -945,6 +1004,58 @@ void main() {
   });
 
   group('ModemLocalFirmwareDataSource', () {
+    test('getModemIdentity extracts 15-digit IMEI from get_device_info and ignores invalid placeholders', () async {
+      final validClient = MockClient((request) async {
+        final method = request.url.queryParameters['method'];
+        if (method == 'get_ww_version') {
+          return http.Response('{"sw_ver":"Mobile.Router.B15","hw_ver":"H02"}', 200);
+        }
+        if (method == 'get_device_info') {
+          return http.Response(
+            '{"result":0,"sn":"M561025610009192","IMEI":"352060983444058","device_type":"mifi","platform":"ASR"}',
+            200,
+          );
+        }
+        if (method == 'get_bat_info') {
+          return http.Response('{"capacity":85,"status":0}', 200);
+        }
+        return http.Response('{}', 200);
+      });
+
+      final dsValid = ModemLocalFirmwareDataSource(
+        rawClient: validClient,
+        sessionIdProvider: ({bool forceRenew = false}) async => 'TEST_CGISID',
+      );
+      final idValid = await dsValid.getModemIdentity();
+      expect(idValid.imei, '352060983444058');
+      expect(idValid.serialNumber, 'M561025610009192');
+      expect(idValid.modelCode, 'M56');
+
+      final noImeiClient = MockClient((request) async {
+        final method = request.url.queryParameters['method'];
+        if (method == 'get_ww_version') {
+          return http.Response('{"sw_ver":"Mobile.Router.B15","hw_ver":"H02"}', 200);
+        }
+        if (method == 'get_device_info') {
+          return http.Response(
+            '{"result":0,"sn":"M561025610009192","IMEI":"N/A","device_type":"mifi","platform":"ASR"}',
+            200,
+          );
+        }
+        if (method == 'get_bat_info') {
+          return http.Response('{"capacity":85,"status":0}', 200);
+        }
+        return http.Response('{}', 200);
+      });
+
+      final dsInvalid = ModemLocalFirmwareDataSource(
+        rawClient: noImeiClient,
+        sessionIdProvider: ({bool forceRenew = false}) async => 'TEST_CGISID',
+      );
+      final idInvalid = await dsInvalid.getModemIdentity();
+      expect(idInvalid.imei, isEmpty);
+    });
+
     test('resolves model code from serial number', () {
       expect(
         ModemLocalFirmwareDataSource.resolveModelCodeFromSn('M561025610009192'),
@@ -1310,6 +1421,183 @@ void main() {
       } finally {
         await tempDir.delete(recursive: true);
       }
+    });
+  });
+
+  group('Firmware Telemetry Reporting (/api/agent/modem-firmware/report)', () {
+    test('ModemFirmwareStatusReport serializes required and optional fields accurately', () {
+      const successReport = ModemFirmwareStatusReport(
+        releaseId: 12,
+        status: ModemFirmwareReportStatus.flashedSuccess,
+        sourceHost: 'test.sam4g.com',
+        modemImei: '352060-98-344405-8',
+        modemSn: 'M561025610009192',
+        modemModel: 'M56',
+        fromVersion: 'Mobile.Router.B15',
+        toVersion: 'Mobile.Router.B19',
+        androidVersion: '17',
+        androidSdk: 37,
+        appVersion: '1.0.5',
+        durationSeconds: 42,
+        errorCode: 'ignored_on_success',
+        errorMessage: 'ignored_on_success',
+      );
+
+      final successPayload = successReport.toApiPayload();
+      expect(successPayload['release_id'], 12);
+      expect(successPayload['status'], 'flashed_success');
+      expect(successPayload['modem_imei'], '352060983444058');
+      expect(successPayload['modem_sn'], 'M561025610009192');
+      expect(successPayload['modem_model'], 'M56');
+      expect(successPayload['from_version'], 'Mobile.Router.B15');
+      expect(successPayload['to_version'], 'Mobile.Router.B19');
+      expect(successPayload['android_version'], '17');
+      expect(successPayload['android_sdk'], 37);
+      expect(successPayload['app_version'], '1.0.5');
+      expect(successPayload['duration_seconds'], 42);
+      expect(successPayload.containsKey('error_code'), isFalse);
+      expect(successPayload.containsKey('error_message'), isFalse);
+
+      const failedReport = ModemFirmwareStatusReport(
+        releaseId: 12,
+        status: ModemFirmwareReportStatus.failed,
+        modemImei: 'N/A',
+        durationSeconds: 18,
+        errorCode: 'network_error',
+        errorMessage: 'Connection closed',
+      );
+
+      final failedPayload = failedReport.toApiPayload();
+      expect(failedPayload['release_id'], 12);
+      expect(failedPayload['status'], 'failed');
+      expect(failedPayload.containsKey('modem_imei'), isFalse);
+      expect(failedPayload['error_code'], 'network_error');
+      expect(failedPayload['error_message'], 'Connection closed');
+    });
+
+    test('sendTelemetryReport signs /report path, handles 201 Created, 401 clock skew, 422 drop, and 5xx retry', () async {
+      int attempts = 0;
+      final serverDate = HttpDate.format(DateTime.utc(2026, 11, 30, 20, 0, 0));
+      final expectedTs =
+          (DateTime.utc(2026, 11, 30, 20, 0, 0).millisecondsSinceEpoch ~/ 1000)
+              .toString();
+
+      final mockClient = MockClient((request) async {
+        attempts++;
+        expect(request.method, 'POST');
+        expect(request.url.toString(), 'https://test.sam4g.com/api/agent/modem-firmware/report');
+        expect(request.headers['Content-Type'], startsWith('application/json'));
+
+        final ts = request.headers['X-Timestamp']!;
+        final nonce = request.headers['X-Request-Nonce']!;
+        final expectedSig = Hmac(
+          sha256,
+          utf8.encode('linkary_mobile_firmware_secure_salt_2026'),
+        ).convert(utf8.encode('$ts:$nonce:/api/agent/modem-firmware/report')).toString();
+        expect(request.headers['X-App-Signature'], expectedSig);
+
+        if (attempts == 1) {
+          return http.Response(
+            '{"success":false}',
+            401,
+            headers: {'date': serverDate, 'content-type': 'application/json'},
+          );
+        }
+        if (attempts == 2) {
+          expect(ts, expectedTs);
+          return http.Response(
+            '{"success":true,"data":{"log_id":1,"release_id":5,"status":"flashed_success"}}',
+            201,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        if (attempts == 3) {
+          return http.Response('{"success":false}', 422);
+        }
+        return http.Response('{"success":false}', 503);
+      });
+
+      final ds = ModemFirmwareRemoteDataSource(
+        client: mockClient,
+        checkEndpoints: const ['https://test.sam4g.com/api/agent/modem-firmware/check'],
+      );
+
+      final res1 = await ds.sendTelemetryReport(
+        {'release_id': 5, 'status': 'flashed_success'},
+        sourceHost: 'test.sam4g.com',
+      );
+      expect(res1, FirmwareReportDeliveryStatus.delivered);
+      expect(attempts, 2);
+
+      final res2 = await ds.sendTelemetryReport(
+        {'release_id': 5, 'status': 'started'},
+        sourceHost: 'test.sam4g.com',
+      );
+      expect(res2, FirmwareReportDeliveryStatus.dropPermanent);
+
+      final res3 = await ds.sendTelemetryReport(
+        {'release_id': 5, 'status': 'downloaded'},
+        sourceHost: 'test.sam4g.com',
+      );
+      expect(res3, FirmwareReportDeliveryStatus.retryLater);
+    });
+
+    test('ModemFirmwareRepositoryImpl queues failed telemetry offline and flushes when connectivity returns', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final localStorage = ModemFirmwareLocalStorage(sharedPreferences: prefs);
+
+      bool online = false;
+      final sentBodies = <Map<String, dynamic>>[];
+
+      final mockClient = MockClient((request) async {
+        if (!online) {
+          throw const SocketException('Modem rebooting / offline');
+        }
+        sentBodies.add(jsonDecode(request.body) as Map<String, dynamic>);
+        return http.Response(
+          '{"success":true,"data":{"log_id":9,"release_id":7,"status":"flashed_success"}}',
+          201,
+        );
+      });
+
+      final repo = ModemFirmwareRepositoryImpl(
+        remoteDataSource: ModemFirmwareRemoteDataSource(
+          client: mockClient,
+          checkEndpoints: const ['https://sam4g.com/api/agent/modem-firmware/check'],
+        ),
+        localFirmwareDataSource: ModemLocalFirmwareDataSource(
+          rawClient: MockClient((_) async => http.Response('{}', 200)),
+          sessionIdProvider: ({bool forceRenew = false}) async => 'SID',
+        ),
+        localStorage: localStorage,
+        cacheStorage: ModemFirmwareCacheStorage(),
+        backgroundBridge: _FakeBackgroundBridge(),
+      );
+
+      // While offline: must not throw, queues report in SharedPreferences
+      await repo.reportFirmwareStatus(
+        const ModemFirmwareStatusReport(
+          releaseId: 7,
+          status: ModemFirmwareReportStatus.flashedSuccess,
+          sourceHost: 'sam4g.com',
+          modemImei: '352060983444058',
+          durationSeconds: 55,
+        ),
+      );
+
+      expect((await localStorage.getPendingReports()).length, 1);
+      expect(sentBodies, isEmpty);
+
+      // Connectivity returns -> flush delivers queued report and clears queue
+      online = true;
+      await repo.flushPendingReports();
+
+      expect(sentBodies.length, 1);
+      expect(sentBodies.first['release_id'], 7);
+      expect(sentBodies.first['status'], 'flashed_success');
+      expect(sentBodies.first['modem_imei'], '352060983444058');
+      expect(await localStorage.getPendingReports(), isEmpty);
     });
   });
 }

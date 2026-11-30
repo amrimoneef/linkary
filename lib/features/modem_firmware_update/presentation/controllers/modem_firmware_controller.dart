@@ -63,6 +63,15 @@ class ModemFirmwareController extends GetxController {
   bool _failedDuringInstall = false;
   bool _openingFromNotification = false;
 
+  String _cachedAndroidVersion = '';
+  int _cachedAndroidSdk = 0;
+  String _cachedAppVersion = '';
+  DateTime? _downloadStartTime;
+  DateTime? _installStartTime;
+  int? _startedReportedReleaseId;
+  int? _downloadedReportedReleaseId;
+  bool _terminalReportSentForInstall = false;
+
   @override
   void onInit() {
     super.onInit();
@@ -190,6 +199,12 @@ class ModemFirmwareController extends GetxController {
         appVersion = '${pkg.version}+${pkg.buildNumber}';
       } catch (_) {}
 
+      _cachedAndroidVersion = androidVersion;
+      _cachedAndroidSdk = androidSdk;
+      _cachedAppVersion = appVersion;
+
+      unawaited(repository.flushPendingReports());
+
       final result = await checkUpdateUseCase.execute(
         androidVersion: androidVersion,
         androidSdk: androidSdk,
@@ -316,12 +331,89 @@ class ModemFirmwareController extends GetxController {
     );
   }
 
+  Future<void> _ensureDeviceEnvMetadata() async {
+    if (_cachedAndroidVersion.isEmpty && Platform.isAndroid) {
+      try {
+        final info = await deviceInfoPlugin.androidInfo;
+        _cachedAndroidVersion = info.version.release.trim();
+        _cachedAndroidSdk = info.version.sdkInt;
+      } catch (_) {}
+    }
+    if (_cachedAppVersion.isEmpty) {
+      try {
+        final pkg = await PackageInfo.fromPlatform();
+        _cachedAppVersion = '${pkg.version}+${pkg.buildNumber}';
+      } catch (_) {}
+    }
+  }
+
+  void _emitTelemetryReport({
+    required ModemFirmwareUpdateEntity update,
+    required ModemFirmwareReportStatus status,
+    int? durationSeconds,
+    String? errorCode,
+    String? errorMessage,
+  }) {
+    final identity = modemIdentity.value;
+    unawaited(() async {
+      await _ensureDeviceEnvMetadata();
+      await repository.reportFirmwareStatus(
+        ModemFirmwareStatusReport(
+          releaseId: update.releaseId,
+          status: status,
+          sourceHost: update.sourceHost,
+          modemImei: identity?.imei ?? '',
+          modemSn: identity?.serialNumber ?? '',
+          modemModel: (identity?.modelCode.isNotEmpty ?? false)
+              ? identity!.modelCode
+              : update.modemModel,
+          fromVersion: (identity?.swVersion.isNotEmpty ?? false)
+              ? identity!.swVersion
+              : update.currentModemVersion,
+          toVersion: update.targetModemVersion,
+          androidVersion: _cachedAndroidVersion,
+          androidSdk: _cachedAndroidSdk,
+          appVersion: _cachedAppVersion,
+          durationSeconds: durationSeconds,
+          errorCode: errorCode,
+          errorMessage: errorMessage,
+        ),
+      );
+    }());
+  }
+
+  String _classifyTelemetryError(Object error) {
+    if (error is TimeoutException) return 'timeout';
+    final msg = error.toString().toLowerCase();
+    if (msg.contains('timeout') || msg.contains('انتهى وقت')) return 'timeout';
+    if (msg.contains('sha-256') || msg.contains('sha256') || msg.contains('البصمة')) {
+      return 'sha256_mismatch';
+    }
+    if (msg.contains('45%') || msg.contains('بطارية')) return 'low_battery';
+    if (msg.contains('nginx basic auth')) return 'nginx_basic_auth';
+    if (msg.contains('401') || msg.contains('التحقق الأمني') || msg.contains('توقيع')) {
+      return 'signature_error';
+    }
+    if (msg.contains('session') || msg.contains('جلسة')) return 'session_expired';
+    if (msg.contains('connection closed') ||
+        msg.contains('انقطع الاتصال') ||
+        msg.contains('socket') ||
+        msg.contains('اتصال')) {
+      return 'network_error';
+    }
+    if (msg.contains('فشل المودم') || msg.contains('تثبيت')) {
+      return 'modem_flash_failed';
+    }
+    return 'unknown_error';
+  }
+
   void _attachToOngoingNativeDownload(
     ModemFirmwareUpdateEntity update,
     Map<String, dynamic> nativeStatus,
   ) {
     _downloadSubscription?.cancel();
     _failedDuringInstall = false;
+    _downloadStartTime ??= DateTime.now();
     errorMessage.value = null;
     installStage.value = (nativeStatus['status'] == 'verifying')
         ? FirmwareInstallStage.verifying
@@ -344,16 +436,48 @@ class ModemFirmwareController extends GetxController {
 
         if (event.stage == FirmwareInstallStage.readyToInstall) {
           isFileCachedAndVerified.value = true;
+          if (_downloadedReportedReleaseId != update.releaseId) {
+            _downloadedReportedReleaseId = update.releaseId;
+            final durationSecs = _downloadStartTime != null
+                ? DateTime.now().difference(_downloadStartTime!).inSeconds
+                : null;
+            _emitTelemetryReport(
+              update: update,
+              status: ModemFirmwareReportStatus.downloaded,
+              durationSeconds: durationSecs,
+            );
+          }
           await Future.wait([
             refreshBatteryStatus(),
             refreshWifiDiagnostics(),
           ]);
+        } else if (event.stage == FirmwareInstallStage.failed) {
+          final durationSecs = _downloadStartTime != null
+              ? DateTime.now().difference(_downloadStartTime!).inSeconds
+              : null;
+          _emitTelemetryReport(
+            update: update,
+            status: ModemFirmwareReportStatus.failed,
+            durationSeconds: durationSecs,
+            errorCode: _classifyTelemetryError(event.message),
+            errorMessage: event.message,
+          );
         }
       },
       onError: (Object error) {
         installStage.value = FirmwareInstallStage.failed;
         errorMessage.value = error.toString().replaceFirst('Exception: ', '');
         statusMessage.value = errorMessage.value ?? 'تعذر إكمال تنزيل ملف التحديث.';
+        final durationSecs = _downloadStartTime != null
+            ? DateTime.now().difference(_downloadStartTime!).inSeconds
+            : null;
+        _emitTelemetryReport(
+          update: update,
+          status: ModemFirmwareReportStatus.failed,
+          durationSeconds: durationSecs,
+          errorCode: _classifyTelemetryError(error),
+          errorMessage: errorMessage.value,
+        );
       },
       cancelOnError: true,
     );
@@ -366,6 +490,16 @@ class ModemFirmwareController extends GetxController {
     await _downloadSubscription?.cancel();
     await repository.clearSnooze(update.snoozeKey);
     _failedDuringInstall = false;
+    _downloadStartTime = DateTime.now();
+    if (_downloadedReportedReleaseId == update.releaseId) {
+      _downloadedReportedReleaseId = null;
+    }
+    _startedReportedReleaseId = update.releaseId;
+    _emitTelemetryReport(
+      update: update,
+      status: ModemFirmwareReportStatus.started,
+    );
+
     errorMessage.value = null;
     progress.value = 0.0;
     receivedBytes.value = 0;
@@ -385,6 +519,17 @@ class ModemFirmwareController extends GetxController {
 
         if (event.stage == FirmwareInstallStage.readyToInstall) {
           isFileCachedAndVerified.value = true;
+          if (_downloadedReportedReleaseId != update.releaseId) {
+            _downloadedReportedReleaseId = update.releaseId;
+            final durationSecs = _downloadStartTime != null
+                ? DateTime.now().difference(_downloadStartTime!).inSeconds
+                : null;
+            _emitTelemetryReport(
+              update: update,
+              status: ModemFirmwareReportStatus.downloaded,
+              durationSeconds: durationSecs,
+            );
+          }
           await Future.wait([
             refreshBatteryStatus(),
             refreshWifiDiagnostics(),
@@ -395,6 +540,19 @@ class ModemFirmwareController extends GetxController {
               'اكتمل تنزيل ملف تحديث المودم والتحقق من سلامته.',
             );
           }
+        } else if (event.stage == FirmwareInstallStage.failed) {
+          _failedDuringInstall = false;
+          errorMessage.value = event.message;
+          final durationSecs = _downloadStartTime != null
+              ? DateTime.now().difference(_downloadStartTime!).inSeconds
+              : null;
+          _emitTelemetryReport(
+            update: update,
+            status: ModemFirmwareReportStatus.failed,
+            durationSeconds: durationSecs,
+            errorCode: _classifyTelemetryError(event.message),
+            errorMessage: event.message,
+          );
         }
       },
       onError: (Object error) {
@@ -402,6 +560,16 @@ class ModemFirmwareController extends GetxController {
         installStage.value = FirmwareInstallStage.failed;
         errorMessage.value = error.toString().replaceFirst('Exception: ', '');
         statusMessage.value = errorMessage.value ?? 'تعذر إكمال تنزيل ملف التحديث.';
+        final durationSecs = _downloadStartTime != null
+            ? DateTime.now().difference(_downloadStartTime!).inSeconds
+            : null;
+        _emitTelemetryReport(
+          update: update,
+          status: ModemFirmwareReportStatus.failed,
+          durationSeconds: durationSecs,
+          errorCode: _classifyTelemetryError(error),
+          errorMessage: errorMessage.value,
+        );
       },
       cancelOnError: true,
     );
@@ -425,6 +593,16 @@ class ModemFirmwareController extends GetxController {
 
     await _installSubscription?.cancel();
     _failedDuringInstall = true;
+    _installStartTime = DateTime.now();
+    _terminalReportSentForInstall = false;
+    if (_startedReportedReleaseId != update.releaseId) {
+      _startedReportedReleaseId = update.releaseId;
+      _emitTelemetryReport(
+        update: update,
+        status: ModemFirmwareReportStatus.started,
+      );
+    }
+
     errorMessage.value = null;
     progress.value = 0.0;
     installStage.value = FirmwareInstallStage.verifying;
@@ -439,6 +617,17 @@ class ModemFirmwareController extends GetxController {
         statusMessage.value = event.message;
 
         if (event.stage == FirmwareInstallStage.completed) {
+          if (!_terminalReportSentForInstall) {
+            _terminalReportSentForInstall = true;
+            final durationSecs = _installStartTime != null
+                ? DateTime.now().difference(_installStartTime!).inSeconds
+                : null;
+            _emitTelemetryReport(
+              update: update,
+              status: ModemFirmwareReportStatus.flashedSuccess,
+              durationSeconds: durationSecs,
+            );
+          }
           if (Get.isDialogOpen == true) {
             Get.back();
           }
@@ -451,6 +640,19 @@ class ModemFirmwareController extends GetxController {
         installStage.value = FirmwareInstallStage.failed;
         errorMessage.value = error.toString().replaceFirst('Exception: ', '');
         statusMessage.value = errorMessage.value ?? 'حدث خطأ غير متوقع أثناء التثبيت.';
+        if (!_terminalReportSentForInstall) {
+          _terminalReportSentForInstall = true;
+          final durationSecs = _installStartTime != null
+              ? DateTime.now().difference(_installStartTime!).inSeconds
+              : null;
+          _emitTelemetryReport(
+            update: update,
+            status: ModemFirmwareReportStatus.failed,
+            durationSeconds: durationSecs,
+            errorCode: _classifyTelemetryError(error),
+            errorMessage: errorMessage.value,
+          );
+        }
       },
       cancelOnError: true,
     );

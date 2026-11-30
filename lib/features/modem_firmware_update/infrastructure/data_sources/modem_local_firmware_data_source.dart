@@ -130,6 +130,9 @@ class ModemLocalFirmwareDataSource {
     final swVer = (versionJson['sw_ver'] ?? '').toString().trim();
     final hwVer = (versionJson['hw_ver'] ?? '').toString().trim();
     final sn = (deviceJson['sn'] ?? '').toString().trim();
+    final imei = ModemDeviceIdentity.normalizeImei(
+      (deviceJson['IMEI'] ?? deviceJson['imei'])?.toString(),
+    );
     final deviceType = (deviceJson['device_type'] ?? 'mifi').toString().trim();
     final platform = (deviceJson['platform'] ?? '').toString().trim();
 
@@ -141,6 +144,7 @@ class ModemLocalFirmwareDataSource {
       swVersion: swVer,
       hwVersion: hwVer,
       serialNumber: sn,
+      imei: imei,
       modelCode: resolveModelCodeFromSn(sn),
       deviceType: deviceType,
       platform: platform,

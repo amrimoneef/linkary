@@ -161,6 +161,7 @@ Route::prefix('agent/modem-firmware')
 - `modem_hw_version` (string, optional): مثال `Mobile.Router.H02`
 - `modem_model` (string, optional): مثال `M56`
 - `modem_sn` (string, optional): مثال `M561025610009192`
+- `modem_imei` (string, optional): رقم الـ IMEI المكون من 15 رقماً، مثال `861234567890123`
 - `app_version` (string, optional): مثال `1.0.4+13`
 
 **الاستجابة عند توفر تحديث (`200 OK`):**
@@ -221,3 +222,11 @@ return response()->file($fullPath, [
   - `gzip off;`
   - `proxy_buffering off;` (إذا كان هناك Reverse Proxy أو Varnish)
 - يُرسل السيرفر `file_size` و`file_sha256` في `/check` ويقوم التطبيق بتنزيل الملف لمرة واحدة فقط وتخزينه محلياً مع التحقق من البصمة الرقمية `SHA-256` قبل الرفع للمودم.
+
+### ج) تقارير حالة التحديث (Telemetry)
+`POST /api/agent/modem-firmware/report`
+
+يرسل التطبيق التقرير بنفس ترويسات `HMAC-SHA256` مع التوقيع على المسار فقط (`{timestamp}:{nonce}:/api/agent/modem-firmware/report`):
+- الحقول الإلزامية: `release_id`, `status` (`started` | `downloaded` | `flashed_success` | `failed`)
+- الحقول الاختيارية: `modem_imei` (15 رقماً)، `modem_sn`، `modem_model`، `from_version`، `to_version`، `android_version`، `android_sdk`، `app_version`، `duration_seconds`، وعند `failed`: `error_code`, `error_message`
+- الاستجابة (`201 Created`): `{"success": true, "data": {"log_id": 1, "release_id": 1, "status": "flashed_success"}}`

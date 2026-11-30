@@ -24,11 +24,18 @@ class _EndpointProbeResult {
         update = null;
 }
 
+enum FirmwareReportDeliveryStatus {
+  delivered,
+  dropPermanent,
+  retryLater,
+}
+
 class ModemFirmwareRemoteDataSource {
   static const String productionCheckEndpoint =
       'https://sam4g.com/api/agent/modem-firmware/check';
   static const String stagingCheckEndpoint =
       'https://test.sam4g.com/api/agent/modem-firmware/check';
+  static const String reportPath = '/api/agent/modem-firmware/report';
 
   static const String appPackageId = 'com.sam4g.app_settings';
   static const String userAgentValue = 'Settings-App/1.0.4';
@@ -92,6 +99,7 @@ class ModemFirmwareRemoteDataSource {
     required ModemDeviceIdentity modemIdentity,
     required String appVersion,
   }) async {
+    final cleanImei = ModemDeviceIdentity.normalizeImei(modemIdentity.imei);
     final queryParams = <String, String>{
       'android_version': androidVersion,
       if (androidSdk > 0) 'android_sdk': androidSdk.toString(),
@@ -99,6 +107,7 @@ class ModemFirmwareRemoteDataSource {
       if (modemIdentity.hwVersion.isNotEmpty) 'modem_hw_version': modemIdentity.hwVersion,
       if (modemIdentity.modelCode.isNotEmpty) 'modem_model': modemIdentity.modelCode,
       if (modemIdentity.serialNumber.isNotEmpty) 'modem_sn': modemIdentity.serialNumber,
+      if (cleanImei.isNotEmpty) 'modem_imei': cleanImei,
       if (appVersion.isNotEmpty) 'app_version': appVersion,
     };
 
@@ -465,5 +474,83 @@ class ModemFirmwareRemoteDataSource {
     } catch (_) {
       return null;
     }
+  }
+
+  Uri _resolveReportUri(String sourceHost) {
+    final cleanHost = sourceHost.trim().toLowerCase();
+    for (final endpoint in checkEndpoints) {
+      final parsed = Uri.tryParse(endpoint);
+      if (parsed != null &&
+          cleanHost.isNotEmpty &&
+          parsed.host.toLowerCase() == cleanHost) {
+        return parsed.replace(path: reportPath, queryParameters: null);
+      }
+    }
+    if (cleanHost.isNotEmpty) {
+      return Uri(scheme: 'https', host: cleanHost, path: reportPath);
+    }
+    final fallback = Uri.parse(
+      checkEndpoints.isNotEmpty ? checkEndpoints.first : productionCheckEndpoint,
+    );
+    return fallback.replace(path: reportPath, queryParameters: null);
+  }
+
+  /// إرسال تقرير حالة تحديث المودم (started | downloaded | flashed_success | failed)
+  /// مع التوقيع الرقمي على المسار فقط وتجديد التوقيت تلقائياً عند 401.
+  Future<FirmwareReportDeliveryStatus> sendTelemetryReport(
+    Map<String, dynamic> payload, {
+    String sourceHost = '',
+  }) async {
+    final uri = _resolveReportUri(sourceHost);
+    final encodedBody = utf8.encode(jsonEncode(payload));
+
+    try {
+      var response = await _postSignedReport(uri, encodedBody);
+
+      if (response.statusCode == 401) {
+        final wwwAuth = response.headers['www-authenticate'] ?? '';
+        if (wwwAuth.toLowerCase().contains('basic')) {
+          return FirmwareReportDeliveryStatus.retryLater;
+        }
+        final serverNow = _parseServerDateHeader(response.headers['date']);
+        if (serverNow != null) {
+          response = await _postSignedReport(uri, encodedBody, now: serverNow);
+        }
+      }
+
+      if (response.statusCode >= 200 && response.statusCode < 300) {
+        return FirmwareReportDeliveryStatus.delivered;
+      }
+      if (response.statusCode == 400 ||
+          response.statusCode == 404 ||
+          response.statusCode == 422) {
+        debugPrint(
+          'ℹ️ [ModemFirmwareReport] Dropping non-retryable ${response.statusCode}: ${response.body}',
+        );
+        return FirmwareReportDeliveryStatus.dropPermanent;
+      }
+      debugPrint(
+        '⚠️ [ModemFirmwareReport] Deferred ${response.statusCode} for ${uri.host}',
+      );
+      return FirmwareReportDeliveryStatus.retryLater;
+    } catch (e) {
+      debugPrint('ℹ️ [ModemFirmwareReport] Send deferred (${uri.host}): $e');
+      return FirmwareReportDeliveryStatus.retryLater;
+    }
+  }
+
+  Future<http.Response> _postSignedReport(
+    Uri uri,
+    List<int> bodyBytes, {
+    DateTime? now,
+  }) {
+    final headers = buildSignedHeaders(
+      uri,
+      accept: 'application/json',
+      now: now,
+    )..['Content-Type'] = 'application/json; charset=utf-8';
+    return client
+        .post(uri, headers: headers, body: bodyBytes)
+        .timeout(const Duration(seconds: 6));
   }
 }

@@ -32,4 +32,8 @@ abstract class ModemFirmwareRepository {
     required ModemFirmwareUpdateEntity update,
     required ModemDeviceIdentity identity,
   });
+
+  Future<void> reportFirmwareStatus(ModemFirmwareStatusReport report);
+
+  Future<void> flushPendingReports();
 }

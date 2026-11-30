@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:get/get.dart';
 
 import '../../../../core/network/session_heartbeat_service.dart';
@@ -313,6 +314,8 @@ class ModemFirmwareRepositoryImpl implements ModemFirmwareRepository {
       );
 
       await localFirmwareDataSource.rebootModem();
+      // فك ربط العملية بشبكة واي فاي المودم فور إرسال أمر إعادة التشغيل حتى يتمكن الهاتف من إرسال تقرير النجاح عبر أي شبكة متاحة
+      await backgroundBridge.bindProcessToModemWifi(false);
 
       yield const FirmwareUpdateProgress(
         stage: FirmwareInstallStage.completed,
@@ -326,6 +329,60 @@ class ModemFirmwareRepositoryImpl implements ModemFirmwareRepository {
       if (!completedReboot) {
         _setModemBusyState(false);
       }
+    }
+  }
+
+  @override
+  Future<void> reportFirmwareStatus(ModemFirmwareStatusReport report) async {
+    try {
+      final payload = report.toApiPayload();
+      final result = await remoteDataSource.sendTelemetryReport(
+        payload,
+        sourceHost: report.sourceHost,
+      );
+      if (result == FirmwareReportDeliveryStatus.retryLater) {
+        await localStorage.enqueuePendingReport(
+          sourceHost: report.sourceHost,
+          payload: payload,
+        );
+      }
+    } catch (e) {
+      debugPrint('ℹ️ [ModemFirmwareRepo] Telemetry report skipped: $e');
+    }
+  }
+
+  @override
+  Future<void> flushPendingReports() async {
+    try {
+      final pending = await localStorage.getPendingReports();
+      if (pending.isEmpty) return;
+
+      final remaining = <Map<String, dynamic>>[];
+      bool networkBlocked = false;
+
+      for (int i = 0; i < pending.length; i++) {
+        final entry = pending[i];
+        if (networkBlocked) {
+          remaining.add(entry);
+          continue;
+        }
+        final payload = entry['payload'];
+        if (payload is! Map) continue;
+
+        final host = (entry['source_host'] ?? '').toString();
+        final status = await remoteDataSource.sendTelemetryReport(
+          Map<String, dynamic>.from(payload),
+          sourceHost: host,
+        );
+        if (status == FirmwareReportDeliveryStatus.retryLater) {
+          remaining.add(entry);
+          networkBlocked = true;
+        }
+      }
+
+      await localStorage.savePendingReports(remaining);
+    } catch (e) {
+      debugPrint('ℹ️ [ModemFirmwareRepo] Flush pending reports skipped: $e');
     }
   }
 
