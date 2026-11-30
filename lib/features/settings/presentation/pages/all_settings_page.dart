@@ -3,6 +3,7 @@ import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:iconsax/iconsax.dart';
+import 'package:linkary/core/widgets/spinning_icon.dart';
 import '../../../../core/services/tutorial_service.dart';
 import '../../../dashboard/presentation/controllers/dashboard_controller.dart';
 import '../../../modem_auth/presentation/controllers/auth_controller.dart';
@@ -18,6 +19,7 @@ import '../../../device_data_limit/presentation/controllers/device_data_limit_co
 import '../../../parental_control/presentation/pages/parental_control_page.dart';
 import '../../../about/presentation/pages/about_page.dart';
 import '../../../settings/presentation/pages/admin_settings_page.dart';
+import '../../../settings/presentation/pages/about_modem_page.dart';
 import '../../../settings/presentation/pages/lcd_settings_page.dart';
 import '../../../device_management/presentation/pages/device_management_page.dart';
 import '../../../modem_finder/presentation/pages/modem_finder_settings_page.dart';
@@ -322,12 +324,47 @@ class AllSettingsPage extends StatelessWidget {
         ),
 
         // 8.5 تحديث نظام المودم
+        Builder(
+          builder: (context) {
+            final firmwareController = Get.isRegistered<ModemFirmwareController>()
+                ? Get.find<ModemFirmwareController>()
+                : null;
+            if (firmwareController == null) {
+              return _buildSettingCard(
+                cardKey: const Key('settings_modem_update_card'),
+                title: 'تحديث المودم',
+                subtitle: 'فحص وتحديث نظام المودم',
+                icon: Iconsax.refresh_circle,
+                gradientColors: const [Color(0xFF00C6FF), Color(0xFF0072FF)],
+                onTap: () {},
+              );
+            }
+            return Obx(() {
+              final isChecking = firmwareController.isChecking.value;
+              return _buildSettingCard(
+                cardKey: const Key('settings_modem_update_card'),
+                title: isChecking ? 'جاري الفحص....' : 'تحديث المودم',
+                subtitle: isChecking
+                    ? 'التحقق من توفر تحديث جديد للمودم'
+                    : 'فحص وتحديث نظام المودم',
+                icon: Iconsax.refresh_circle,
+                isIconSpinning: isChecking,
+                gradientColors: const [Color(0xFF00C6FF), Color(0xFF0072FF)],
+                onTap: isChecking
+                    ? () {}
+                    : () => firmwareController.checkForUpdate(isManual: true),
+              );
+            });
+          },
+        ),
+
+        // 8.8 حول المودم
         _buildSettingCard(
-          title: 'تحديث المودم',
-          subtitle: 'فحص وتحديث نظام المودم',
-          icon: Iconsax.cpu_setting,
-          gradientColors: const [Color(0xFF00C6FF), Color(0xFF0072FF)],
-          onTap: () => Get.find<ModemFirmwareController>().checkForUpdate(isManual: true),
+          title: 'حول المودم',
+          subtitle: 'معلومات الجهاز ورقم IMEI',
+          icon: Icons.device_unknown,
+          gradientColors: const [Color(0xFF6366F1), Color(0xFF4338CA)],
+          onTap: () => Get.to(() => const AboutModemPage()),
         ),
 
         // 9. حول التطبيق
@@ -344,13 +381,16 @@ class AllSettingsPage extends StatelessWidget {
   }
 
   Widget _buildSettingCard({
+    Key? cardKey,
     required String title,
     required String subtitle,
     required IconData icon,
     required List<Color> gradientColors, // 👈 1. غيرنا هذا إلى قائمة ألوان
     required VoidCallback onTap,
+    bool isIconSpinning = false,
   }) {
     return GestureDetector(
+      key: cardKey,
       onTap: onTap,
       child: Container(
         clipBehavior: Clip.antiAlias,
@@ -381,8 +421,11 @@ class AllSettingsPage extends StatelessWidget {
               right: 15,
               bottom: 15,
               child: Transform.rotate(
-                angle: -0.1,
-                child: Icon(icon, size: 55, color: Colors.white.withValues(alpha: 0.9)),
+                angle: isIconSpinning ? 0 : -0.1,
+                child: SpinningIcon(
+                  isSpinning: isIconSpinning,
+                  child: Icon(icon, size: 55, color: Colors.white.withValues(alpha: 0.9)),
+                ),
               ),
             ),
 

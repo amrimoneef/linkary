@@ -269,6 +269,7 @@ class ModemFirmwareController extends GetxController {
         _failedDuringInstall = false;
       }
 
+      isChecking.value = false;
       await ModemFirmwareUpdateDialog.show(this);
     } catch (e) {
       debugPrint('ℹ️ [ModemFirmware] Update check skipped/failed: $e');

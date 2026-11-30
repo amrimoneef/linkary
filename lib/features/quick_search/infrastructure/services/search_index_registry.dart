@@ -18,6 +18,7 @@ import 'package:linkary/features/url_filter/presentation/pages/url_filter_page.d
 import 'package:linkary/features/device_data_limit/presentation/pages/device_data_limit_page.dart';
 import 'package:linkary/features/settings/presentation/pages/battery_settings_page.dart';
 import 'package:linkary/features/settings/presentation/pages/lcd_settings_page.dart';
+import 'package:linkary/features/settings/presentation/pages/about_modem_page.dart';
 import 'package:linkary/features/settings/presentation/pages/admin_settings_page.dart';
 import 'package:linkary/features/quick_tools_and_widgets/presentation/pages/widgets_settings_page.dart';
 import 'package:linkary/features/about/presentation/pages/about_page.dart';
@@ -1056,6 +1057,29 @@ class SearchIndexRegistry {
           'لينكاري',
         ],
         onTap: () => Get.to(() => const AboutPage()),
+      ),
+
+      // 5.5 حول المودم
+      SearchItem(
+        id: 'screen_about_modem',
+        title: 'حول المودم',
+        subtitle: 'عرض معلومات المودم، إصدار النظام، ونسخ رقم IMEI',
+        icon: Iconsax.cpu,
+        category: SearchCategory.settings,
+        priority: 8,
+        keywords: const [
+          'حول المودم',
+          'معلومات المودم',
+          'imei',
+          'نسخ imei',
+          'الرقم التسلسلي',
+          'sn',
+          'imsi',
+          'السوفتوير',
+          'الهاردوير',
+          'about modem',
+        ],
+        onTap: () => Get.to(() => const AboutModemPage()),
       ),
 
       // صندوق الاقتراحات والملاحظات

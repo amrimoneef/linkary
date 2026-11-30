@@ -66,10 +66,12 @@ import '../../features/parental_control/infrastructure/repositories_impl/parenta
 import '../../features/parental_control/presentation/controllers/parental_control_controller.dart';
 import '../../features/settings/domain/repositories/settings_repository.dart';
 import '../../features/settings/domain/usecases/change_admin_password_usecase.dart';
+import '../../features/settings/domain/usecases/get_modem_info_usecase.dart';
 import '../../features/settings/domain/usecases/get_wifi_settings_usecase.dart';
 import '../../features/settings/domain/usecases/save_wifi_settings_usecase.dart';
 import '../../features/settings/infrastructure/data_sources/settings_remote_data_source.dart';
 import '../../features/settings/infrastructure/repositories_impl/settings_repository_impl.dart';
+import '../../features/settings/presentation/controllers/about_modem_controller.dart';
 import '../../features/settings/presentation/controllers/wifi_settings_controller.dart';
 import '../../features/speed_limit/domain/repositories/speed_limit_repository.dart';
 import '../../features/speed_limit/domain/usecases/speed_limit_usecases.dart';
@@ -254,6 +256,7 @@ Future<void> initDI() async {
   Get.lazyPut(() => GetWifiSettingsUseCase(Get.find()), fenix: true,);
   Get.lazyPut(() => SaveWifiSettingsUseCase(Get.find()), fenix: true,);
   Get.lazyPut(() => ChangeAdminPasswordUseCase(Get.find(), Get.find()), fenix: true);
+  Get.lazyPut(() => GetModemInfoUseCase(Get.find()), fenix: true);
   Get.lazyPut(() => GetSpeedLimitUseCase(Get.find()), fenix: true);
   Get.lazyPut(() => SaveSpeedLimitUseCase(Get.find()), fenix: true);
   Get.lazyPut(() => GetDeviceDataLimitEnableUseCase(Get.find()), fenix: true);
@@ -287,6 +290,9 @@ Future<void> initDI() async {
   Get.lazyPut(() => WifiSettingsController(
     getWifiSettingsUseCase: Get.find(),
     saveWifiSettingsUseCase: Get.find(),
+  ), fenix: true);
+  Get.lazyPut(() => AboutModemController(
+    getModemInfoUseCase: Get.find(),
   ), fenix: true);
   Get.lazyPut(() => SpeedLimitController(
       getUseCase: Get.find(), saveUseCase: Get.find()),
